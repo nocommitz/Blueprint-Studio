@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en" class="is-loading">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blueline – Projects</title>
+<link rel="icon" href="/img/logo.svg">
+<link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+<div class="topbar">
+  <a class="brand" href="/dashboard"><span class="logo"></span> Blueline</a>
+  <span class="spacer"></span>
+  <span class="muted" id="who"></span>
+  <button class="btn sm" id="logout">Log out</button>
+</div>
+<div class="page">
+  <div class="row" style="align-items:flex-end">
+    <div><h1>Projects</h1><div class="muted">Upload plans, generate the 3D model, send it to your client.</div></div>
+  </div>
+
+  <form class="card" id="newForm" style="margin-top:18px">
+    <h2>New project</h2>
+    <div class="row">
+      <div><label for="pname">Project name</label><input id="pname" placeholder="e.g. Smith Family Home" required></div>
+      <div><label for="cname">Client name</label><input id="cname" placeholder="e.g. John Smith"></div>
+    </div>
+    <div class="error" id="err"></div>
+    <button class="btn primary">Create project</button>
+  </form>
+
+  <div class="grid" id="list"></div>
+</div>
+<script type="module">
+import { api, el, badge, when, ready } from '/js/common.js';
+const $ = id => document.getElementById(id);
+
+const me = await api('/api/me');
+$('who').textContent = me.firm ? `${me.name} · ${me.firm}` : me.name;
+$('logout').onclick = async () => { await api('/api/logout', { json: {} }); location.href = '/'; };
+
+async function load() {
+  const projects = await api('/api/projects');
+  $('list').replaceChildren(...(projects.length ? projects.map(p =>
+    el('a', { class: 'card project-card', href: `/project?id=${p.id}` },
+      el('div', { class: 'row', style: 'justify-content:space-between' },
+        el('div', { class: 'name', style: 'flex:none' }, p.name), el('div', { style: 'flex:none' }, badge(p.status))),
+      el('div', { class: 'muted' }, p.client_name ? `Client: ${p.client_name}` : 'No client set'),
+      el('div', { class: 'muted small', style: 'margin-top:8px' },
+        `${p.floors} floor${p.floors === 1 ? '' : 's'} · ${p.client_messages} client message${p.client_messages === 1 ? '' : 's'} · ${when(p.created)}`))
+  ) : [el('div', { class: 'muted' }, 'No projects yet. Create one above.')]));
+}
+
+$('newForm').onsubmit = async e => {
+  e.preventDefault();
+  $('err').textContent = '';
+  try {
+    const { id } = await api('/api/projects', { json: { name: $('pname').value, client_name: $('cname').value } });
+    location.href = `/project?id=${id}`;
+  } catch (err) { $('err').textContent = err.message; }
+};
+load().finally(ready);
+</script>
+</body>
+</html>

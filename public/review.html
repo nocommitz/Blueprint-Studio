@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en" class="is-loading">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Blueline – Review</title>
+<link rel="icon" href="/img/logo.svg">
+<link rel="stylesheet" href="/css/style.css">
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div class="topbar">
+  <span class="brand"><span class="logo"></span> Blueline</span>
+  <span class="spacer"></span>
+  <span class="muted" id="from"></span>
+</div>
+<div class="workspace">
+  <aside class="side clean">
+    <header class="proj-head">
+      <div>
+        <h1 id="pname"></h1>
+        <div class="muted" id="by"></div>
+      </div>
+    </header>
+
+    <div class="step">
+      <p class="lead">Look around your new home in 3D. Use the buttons above the model to see each floor.</p>
+      <div id="notice"></div>
+    </div>
+
+    <div class="step" id="decideStep">
+      <h2>Are you happy with the design?</h2>
+      <div class="decision">
+        <button type="button" class="btn ok big" id="approve">Yes, approve</button>
+        <button type="button" class="btn warn big" id="changes">I want changes</button>
+      </div>
+
+      <form id="fbForm" class="up-box" hidden>
+        <label for="comment" id="commentLabel">What would you like changed?</label>
+        <textarea id="comment" placeholder="e.g. Make the kitchen bigger, move the bathroom window"></textarea>
+        <label for="name">Your name</label>
+        <input id="name" autocomplete="name">
+        <div class="error" id="err"></div>
+        <div class="row">
+          <button type="button" class="btn" id="cancel">Cancel</button>
+          <button class="btn primary" id="sendBtn">Send to architect</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="step" id="convStep" hidden>
+      <h2>Messages</h2>
+      <div class="thread" id="thread"></div>
+      <form id="msgForm" class="reply">
+        <input id="msg" placeholder="Write a message…" autocomplete="off">
+        <button class="btn">Send</button>
+      </form>
+    </div>
+
+    <div class="step">
+      <div class="muted small" id="plans"></div>
+    </div>
+  </aside>
+
+  <main class="stage">
+    <div class="viewer" id="viewer"></div>
+    <div class="toolbar" id="toolbar" hidden></div>
+    <div class="empty" id="empty">Loading…</div>
+  </main>
+</div>
+<script type="module">
+import { api, el, renderThread, mountToolbar, ready } from '/js/common.js';
+import { createViewer } from '/js/viewer.js';
+const $ = id => document.getElementById(id);
+const token = location.pathname.split('/').pop();
+const viewer = createViewer($('viewer'));
+let first = true, project, mode = null, lastKey = '';
+
+async function load() {
+  try { project = await api(`/api/share/${token}`, { allow401: true }); }
+  catch (err) { $('empty').textContent = err.message; return; }
+  const p = project;
+  const key = JSON.stringify([p.status, p.messages.map(m => m.id), p.floors.map(f => f.id)]);
+  if (key === lastKey) return;          // nothing changed: don't touch the page
+  lastKey = key;
+
+  document.title = `${p.name} – Review`;
+  $('pname').textContent = p.name;
+  const arch = `${p.architect.name}${p.architect.firm ? ', ' + p.architect.firm : ''}`;
+  $('by').textContent = `Designed by ${arch}`;
+  $('from').textContent = p.client_name ? `Hi ${p.client_name}` : '';
+  if (first && p.client_name) $('name').value = p.client_name;
+
+  $('notice').replaceChildren(
+    p.status === 'approved' ? el('div', { class: 'status-line ok' }, '✓ You approved this design.') :
+    p.status === 'changes' ? el('div', { class: 'status-line warn' }, 'You asked for changes. Your architect will send an update.') : '');
+  $('decideStep').hidden = p.status === 'approved';
+
+  $('convStep').hidden = !p.messages.length;
+  renderThread($('thread'), p.messages, '');
+
+  $('plans').replaceChildren(...(p.floors.length ? ['Original plans: ', ...p.floors.flatMap((f, i) => [
+    i ? ' · ' : '', el('a', { href: `/api/share/${token}/floors/${f.id}/file`, target: '_blank' }, f.name)])] : []));
+
+  if (first) {
+    const has3D = p.floors.some(f => f.model);
+    $('empty').hidden = has3D; $('toolbar').hidden = !has3D;
+    if (!has3D) $('empty').textContent = 'The 3D model is not ready yet.';
+    viewer.load(p.floors);
+    mountToolbar($('toolbar'), viewer);
+    first = false;
+  }
+}
+
+function openForm(m) {
+  mode = m;
+  $('fbForm').hidden = false;
+  $('err').textContent = '';
+  $('commentLabel').textContent = m === 'approve' ? 'Anything else to add? (optional)' : 'What would you like changed?';
+  $('sendBtn').textContent = m === 'approve' ? 'Approve design' : 'Send to architect';
+  $('sendBtn').className = 'btn ' + (m === 'approve' ? 'ok' : 'primary');
+  $('comment').focus();
+}
+$('approve').onclick = () => openForm('approve');
+$('changes').onclick = () => openForm('changes');
+$('cancel').onclick = () => { $('fbForm').hidden = true; };
+
+async function send(decision, comment) {
+  await api(`/api/share/${token}/feedback`, { json: { decision, comment, name: $('name').value }, allow401: true });
+}
+$('fbForm').onsubmit = async e => {
+  e.preventDefault();
+  $('err').textContent = '';
+  try {
+    await send(mode, $('comment').value);
+    $('comment').value = ''; $('fbForm').hidden = true;
+    load();
+  } catch (err) { $('err').textContent = err.message; }
+};
+$('msgForm').onsubmit = async e => {
+  e.preventDefault();
+  if (!$('msg').value.trim()) return;
+  try { await send('comment', $('msg').value); $('msg').value = ''; load(); } catch {}
+};
+
+load().finally(ready);
+setInterval(load, 20000);   // pick up architect replies
+</script>
+</body>
+</html>

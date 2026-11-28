@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en" class="is-loading">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blueline – Project</title>
+<link rel="icon" href="/img/logo.svg">
+<link rel="stylesheet" href="/css/style.css">
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div class="topbar">
+  <a class="brand" href="/dashboard"><span class="logo"></span> Blueline</a>
+  <a href="/dashboard" class="muted">← All projects</a>
+  <span class="spacer"></span>
+  <span class="muted" id="who"></span>
+</div>
+<div class="workspace">
+  <aside class="side clean">
+    <header class="proj-head">
+      <div>
+        <h1 id="pname"></h1>
+        <div class="muted" id="client"></div>
+      </div>
+      <div class="menu">
+        <button class="icon-btn" id="menuBtn" title="More">⋯</button>
+        <div class="menu-pop" id="menuPop" hidden>
+          <button id="del" class="danger">Delete project</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- STEP 1 -->
+    <div class="step">
+      <div class="step-head"><span class="num" id="n1">1</span><h2>Floor plans</h2></div>
+      <div id="floors" class="floors"></div>
+
+      <button class="btn add-btn" id="addBtn">+ Add floor plan</button>
+
+      <form id="upForm" class="up-box" hidden>
+        <label class="drop" id="drop">
+          <input id="file" type="file" accept=".pdf,.png,.jpg,.jpeg" hidden>
+          <span id="dropText"><b>Choose a file</b><br><span class="muted small">PDF, PNG or JPG</span></span>
+        </label>
+        <label for="fname">Floor name</label>
+        <input id="fname">
+        <div id="scaleBox" hidden>
+          <label for="widthM">Overall building width (metres)</label>
+          <input id="widthM" type="number" step="0.01" min="1" placeholder="e.g. 12">
+        </div>
+        <div class="error" id="upErr"></div>
+        <div class="row">
+          <button type="button" class="btn" id="cancelUp">Cancel</button>
+          <button class="btn primary" id="upBtn">Build 3D</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- STEP 2 -->
+    <div class="step">
+      <div class="step-head"><span class="num" id="n2">2</span><h2>Send to client</h2></div>
+      <button class="btn primary big" id="copy">Copy client link</button>
+      <p class="muted small" id="copied">Paste it in an email or WhatsApp. Your client can view it without logging in.</p>
+    </div>
+
+    <!-- STEP 3 -->
+    <div class="step">
+      <div class="step-head"><span class="num" id="n3">3</span><h2>Client feedback</h2></div>
+      <div id="statusLine"></div>
+      <div class="thread" id="thread"></div>
+      <form id="replyForm" class="reply">
+        <input id="reply" placeholder="Reply to your client…" autocomplete="off">
+        <button class="btn">Send</button>
+      </form>
+      <div class="error" id="replyErr"></div>
+    </div>
+  </aside>
+
+  <main class="stage">
+    <div class="viewer" id="viewer"></div>
+    <div class="toolbar" id="toolbar" hidden></div>
+    <div class="empty" id="empty">Add your first floor plan to see the 3D model.</div>
+  </main>
+</div>
+<script type="module">
+import { api, el, renderThread, mountToolbar, ready } from '/js/common.js';
+import { createViewer } from '/js/viewer.js';
+import { readPlan } from '/js/readPlan.js';
+const $ = id => document.getElementById(id);
+const id = new URLSearchParams(location.search).get('id');
+const FLOOR_NAMES = ['Ground Floor', 'First Floor', 'Second Floor', 'Third Floor', 'Fourth Floor'];
+
+const me = await api('/api/me');
+$('who').textContent = me.name;
+const viewer = createViewer($('viewer'));
+let project;
+
+const STATUS_LINE = {
+  draft:    ['', 'Not sent yet.'],
+  awaiting: ['info', 'Waiting for your client to review.'],
+  approved: ['ok', '✓ Your client approved the design.'],
+  changes:  ['warn', 'Your client asked for changes. See below.'],
+};
+
+async function load(rebuild = true) {
+  project = await api(`/api/projects/${id}`);
+  document.title = `Blueline – ${project.name}`;
+  $('pname').textContent = project.name;
+  $('client').textContent = project.client_name ? `For ${project.client_name}` : '';
+
+  // step 1
+  $('floors').replaceChildren(...project.floors.map(f =>
+    el('div', { class: 'floor' },
+      el('span', { class: 'dot ' + (f.model ? 'ok' : 'bad') }),
+      el('div', { class: 'nm' }, f.name,
+        !f.model ? el('div', { class: 'warn-text' }, 'Could not build 3D from this file') : null),
+      el('a', { class: 'small', href: `/api/projects/${id}/floors/${f.id}/file`, target: '_blank' }, 'View'),
+      el('button', { class: 'icon-btn', title: 'Remove', onclick: () => removeFloor(f) }, '✕'))));
+  const hasFloors = project.floors.length > 0;
+  $('n1').classList.toggle('done', hasFloors);
+  $('n2').classList.toggle('done', project.status !== 'draft');
+  $('n3').classList.toggle('done', project.status === 'approved');
+  $('addBtn').textContent = hasFloors ? '+ Add another floor' : '+ Add floor plan';
+
+  // step 3
+  const [cls, text] = STATUS_LINE[project.status] || ['', ''];
+  $('statusLine').replaceChildren(el('div', { class: `status-line ${cls}` }, text));
+  renderThread($('thread'), project.messages, '');
+
+  if (rebuild) {
+    const has3D = project.floors.some(f => f.model);
+    $('empty').hidden = has3D; $('toolbar').hidden = !has3D;
+    viewer.load(project.floors);
+    mountToolbar($('toolbar'), viewer);
+  }
+}
+
+async function removeFloor(f) {
+  if (!confirm(`Remove "${f.name}"?`)) return;
+  await api(`/api/projects/${id}/floors/${f.id}`, { method: 'DELETE' });
+  load();
+}
+
+// --- upload
+function nextLevel() { return project.floors.length ? Math.max(...project.floors.map(f => f.level)) + 1 : 0; }
+function openUpload(open) {
+  $('upForm').hidden = !open; $('addBtn').hidden = open;
+  if (open) {
+    $('upForm').reset(); $('upErr').textContent = ''; $('scaleBox').hidden = true;
+    $('fname').value = FLOOR_NAMES[nextLevel()] || `Level ${nextLevel()}`;
+    $('dropText').innerHTML = '<b>Choose a file</b><br><span class="muted small">PDF, PNG or JPG</span>';
+  }
+}
+$('addBtn').onclick = () => openUpload(true);
+$('cancelUp').onclick = () => openUpload(false);
+$('file').onchange = () => {
+  const f = $('file').files[0];
+  if (f) $('dropText').replaceChildren(el('b', {}, f.name), el('br'), el('span', { class: 'muted small' }, 'Click to change'));
+};
+
+$('upForm').onsubmit = async e => {
+  e.preventDefault();
+  const file = $('file').files[0];
+  if (!file) { $('upErr').textContent = 'Choose a file first.'; return; }
+  $('upErr').textContent = '';
+  const btn = $('upBtn'), done = () => { btn.disabled = false; btn.textContent = 'Build 3D'; };
+  btn.disabled = true; btn.textContent = 'Reading plan…';
+  let model;
+  try {
+    model = await readPlan(file, { widthM: Number($('widthM').value) || undefined });
+  } catch (err) {
+    $('upErr').textContent = `${err.message}`;
+    if (/scale|width/i.test(err.message)) $('scaleBox').hidden = false;
+    return done();
+  }
+  btn.textContent = 'Uploading…';
+  try {
+    const fd = new FormData();
+    fd.append('name', $('fname').value.trim() || FLOOR_NAMES[nextLevel()] || 'Floor');
+    fd.append('level', nextLevel());
+    fd.append('model', JSON.stringify(model));
+    fd.append('file', file);
+    await api(`/api/projects/${id}/floors`, { method: 'POST', body: fd });
+    openUpload(false);
+    await load();
+  } catch (err) { $('upErr').textContent = err.message; }
+  done();
+};
+
+// --- share
+$('copy').onclick = async () => {
+  const url = `${location.origin}/review/${project.share_token}`;
+  try { await navigator.clipboard.writeText(url); } catch { prompt('Copy this link:', url); }
+  await api(`/api/projects/${id}/share`, { json: {} });
+  $('copy').textContent = '✓ Link copied';
+  $('copied').textContent = `Now paste it in an email or WhatsApp to ${project.client_name || 'your client'}.`;
+  setTimeout(() => { $('copy').textContent = 'Copy client link'; }, 3000);
+  load(false);
+};
+
+// --- reply
+$('replyForm').onsubmit = async e => {
+  e.preventDefault();
+  $('replyErr').textContent = '';
+  try {
+    await api(`/api/projects/${id}/messages`, { json: { body: $('reply').value } });
+    $('reply').value = '';
+    load(false);
+  } catch (err) { $('replyErr').textContent = err.message; }
+};
+
+// --- menu
+$('menuBtn').onclick = e => { e.stopPropagation(); $('menuPop').hidden = !$('menuPop').hidden; };
+document.addEventListener('click', () => { $('menuPop').hidden = true; });
+$('del').onclick = async () => {
+  if (!confirm('Delete this project, its plans and all feedback?')) return;
+  await api(`/api/projects/${id}`, { method: 'DELETE' });
+  location.href = '/dashboard';
+};
+
+load().finally(ready);
+setInterval(async () => {   // pick up new client feedback
+  const p = await api(`/api/projects/${id}`).catch(() => null);
+  if (p && (p.messages.length !== project.messages.length || p.status !== project.status)) load(false);
+}, 15000);
+</script>
+</body>
+</html>

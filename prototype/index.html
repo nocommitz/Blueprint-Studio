@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Blueline – 3D Prototype</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; font-family: system-ui, sans-serif; background: #eef1f4; }
+  #panel {
+    position: absolute; top: 16px; left: 16px; z-index: 10;
+    background: #fff; border-radius: 10px; padding: 14px 16px; width: 220px;
+    box-shadow: 0 4px 18px rgba(0,0,0,.12); font-size: 14px; color: #222;
+  }
+  #panel h1 { font-size: 16px; margin: 0 0 2px; }
+  #panel .sub { color: #667; font-size: 12px; margin-bottom: 12px; }
+  #panel label { display: flex; align-items: center; gap: 8px; margin: 6px 0; cursor: pointer; }
+  #panel .views { display: flex; gap: 6px; margin-top: 10px; }
+  #panel button {
+    flex: 1; padding: 6px 0; border: 1px solid #ccd; background: #f7f8fa;
+    border-radius: 6px; cursor: pointer; font-size: 13px;
+  }
+  #panel button:hover { background: #e9ecf2; }
+  #panel .hint { color: #889; font-size: 11px; margin-top: 10px; line-height: 1.4; }
+  .label {
+    font-size: 11px; font-weight: 600; color: #223; background: rgba(255,255,255,.85);
+    padding: 2px 6px; border-radius: 4px; white-space: nowrap; pointer-events: none;
+  }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="panel">
+  <h1>Blueline</h1>
+  <div class="sub">Example Family Home · 2 floors</div>
+  <label><input type="checkbox" id="tGround" checked> Ground floor</label>
+  <label><input type="checkbox" id="tFirst" checked> First floor</label>
+  <label><input type="checkbox" id="tRoof" checked> Roof</label>
+  <label><input type="checkbox" id="tLabels" checked> Room labels</label>
+  <div class="views">
+    <button id="vExt">Exterior</button>
+    <button id="vTop">Top</button>
+  </div>
+  <div class="hint">Drag to orbit · Scroll to zoom · Right-drag to pan.<br>Untick Roof / First floor to look inside.</div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
+
+/* =====================================================================
+   1. PLAN DATA
+   This is what the software extracts from each uploaded floor plan.
+   Units: metres. Plan origin = north-west outer corner; x → east, z → south.
+   Openings are measured along the wall from its start point (a).
+   ===================================================================== */
+const EXT = 0.2, INT = 0.1;              // wall thickness
+const CEILING = 2.7, SLAB = 0.2;         // assumed (not on the plans)
+const DOOR_H = 2.1;
+
+const door   = (from, to)            => ({ type: 'door',   from, to, sill: 0,   head: DOOR_H });
+const glassD = (from, to)            => ({ type: 'window', from, to, sill: 0,   head: 2.2 });
+const win    = (from, to, sill=0.9)  => ({ type: 'window', from, to, sill,      head: 2.1 });
+const open   = (from, to, head)      => ({ type: 'door',   from, to, sill: 0,   head });
+
+const house = {
+  name: 'Example Family Home',
+  floors: [
+    {
+      name: 'Ground Floor',
+      walls: [
+        { a:[0,0],  b:[12,0], t:EXT, openings:[ glassD(2,4), win(8,10) ] },      // north
+        { a:[12,0], b:[12,9], t:EXT, openings:[ win(1.5,3.5), win(6,8) ] },      // east
+        { a:[0,9],  b:[12,9], t:EXT, openings:[ door(1.0,1.9), win(8.5,10.5) ] },// south (main entry)
+        { a:[0,0],  b:[0,9],  t:EXT, openings:[ win(1.5,3.5) ] },                // west
+        { a:[6,0],  b:[6,5],  t:INT, openings:[ open(1,4,2.4) ] },              // living | kitchen
+        { a:[0,5],  b:[12,5], t:INT, openings:[ door(1.0,1.8), door(8.0,8.8) ] },
+        { a:[5,5],  b:[5,9],  t:INT, openings:[ door(1.4,2.2) ] },              // hall | WC
+        { a:[7,5],  b:[7,9],  t:INT, openings:[ door(2.8,3.6) ] },              // laundry | study
+        { a:[5,7.5],b:[7,7.5],t:INT, openings:[] },                             // WC | laundry
+      ],
+      rooms: [
+        { name:'Living Room',      rect:[0,0,6,5] },
+        { name:'Kitchen & Dining', rect:[6,0,12,5] },
+        { name:'Entrance Hall',    rect:[0,5,3,9] },
+        { name:'Guest WC',         rect:[5,5,7,7.5], wet:true },
+        { name:'Laundry',          rect:[5,7.5,7,9], wet:true },
+        { name:'Study / Guest',    rect:[7,5,12,9] },
+      ],
+      outdoor: [ { name:'Patio', rect:[0,-2,6,0] } ],
+      stairs: { rect:[3,5.5,5,9], up:'north' },
+    },
+    {
+      name: 'First Floor',
+      walls: [
+        { a:[0,0],  b:[12,0], t:EXT, openings:[ glassD(1.5,3.5), win(6,7,1.4), win(8.5,10.5) ] },
+        { a:[12,0], b:[12,9], t:EXT, openings:[ win(1.25,3.25), win(6.25,8.25) ] },
+        { a:[0,9],  b:[12,9], t:EXT, openings:[ win(5.75,6.75,1.4), win(8.5,10.5) ] },
+        { a:[0,0],  b:[0,9],  t:EXT, openings:[ win(1.25,3.25), win(6,8) ] },
+        { a:[5.5,0],b:[5.5,4.5], t:INT, openings:[ door(1.0,1.8) ] },           // master | en-suite
+        { a:[7.5,0],b:[7.5,4.5], t:INT, openings:[] },                          // en-suite | bed 2
+        { a:[0,4.5],b:[12,4.5],  t:INT, openings:[ door(3.5,4.3), door(9.0,9.8) ] },
+        { a:[3,4.5],b:[3,9],     t:INT, openings:[ door(0.1,0.95) ] },          // bed 3 | landing/stairs
+        { a:[3,5.5],b:[12,5.5],  t:INT, openings:[ open(0,2,CEILING), door(2.85,3.65), door(6.0,6.8) ] },
+        { a:[5,5.5],b:[5,9],     t:INT, openings:[] },                          // stairs | bathroom
+        { a:[7.5,5.5],b:[7.5,9], t:INT, openings:[] },                          // bathroom | bed 4
+      ],
+      rooms: [
+        { name:'Master Bedroom', rect:[0,0,5.5,4.5] },
+        { name:'En-suite',       rect:[5.5,0,7.5,4.5], wet:true },
+        { name:'Bedroom 2',      rect:[7.5,0,12,4.5] },
+        { name:'Landing',        rect:[3,4.5,12,5.5] },
+        { name:'Bedroom 3',      rect:[0,4.5,3,9] },
+        { name:'Bathroom',       rect:[5,5.5,7.5,9], wet:true },
+        { name:'Bedroom 4',      rect:[7.5,5.5,12,9] },
+      ],
+      outdoor: [ { name:'Balcony', rect:[0,-1.5,5.5,0], railing:true } ],
+      slabHole: [3.05,5.5,4.95,8.9],     // stair void
+    },
+  ],
+};
+
+/* =====================================================================
+   2. SCENE
+   ===================================================================== */
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xdfe7ee);
+
+const camera = new THREE.PerspectiveCamera(45, innerWidth/innerHeight, 0.1, 500);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const labelRenderer = new CSS2DRenderer();
+labelRenderer.setSize(innerWidth, innerHeight);
+Object.assign(labelRenderer.domElement.style, { position:'absolute', top:'0', pointerEvents:'none' });
+document.body.appendChild(labelRenderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.maxPolarAngle = Math.PI * 0.495;
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x8a9a7a, 1.4));
+const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+sun.position.set(-14, 22, 10);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left:-15, right:15, top:15, bottom:-15, near:1, far:60 });
+scene.add(sun);
+
+const ground = new THREE.Mesh(new THREE.CircleGeometry(40, 64), new THREE.MeshStandardMaterial({ color: 0x9fb88a }));
+ground.rotation.x = -Math.PI/2; ground.position.y = -0.21; ground.receiveShadow = true;
+scene.add(ground);
+
+const M = {
+  wall:  new THREE.MeshStandardMaterial({ color: 0xf4f1ec }),
+  slab:  new THREE.MeshStandardMaterial({ color: 0xd8d4cc }),
+  wood:  new THREE.MeshStandardMaterial({ color: 0xc9a878 }),
+  tile:  new THREE.MeshStandardMaterial({ color: 0xcfdde8 }),
+  pave:  new THREE.MeshStandardMaterial({ color: 0xbdb4a6 }),
+  stair: new THREE.MeshStandardMaterial({ color: 0xa88a62 }),
+  roof:  new THREE.MeshStandardMaterial({ color: 0x6f747a }),
+  glass: new THREE.MeshStandardMaterial({ color: 0x8cc4ff, transparent: true, opacity: 0.35, roughness: 0.05 }),
+};
+
+const houseGroup = new THREE.Group();
+houseGroup.position.set(-6, 0, -4.5);      // centre the 12 × 9 m footprint
+scene.add(houseGroup);
+
+function box(w, h, d, mat, x, y, z, parent) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  m.position.set(x, y, z);
+  m.castShadow = m.receiveShadow = true;
+  parent.add(m);
+  return m;
+}
+
+/* =====================================================================
+   3. GENERATOR  — plan data → 3D geometry
+   ===================================================================== */
+function buildWall(w, baseY, parent) {
+  const [ax, az] = w.a, [bx, bz] = w.b;
+  const len = Math.hypot(bx-ax, bz-az);
+  const dx = (bx-ax)/len, dz = (bz-az)/len;
+  const rotY = -Math.atan2(dz, dx);
+  const ext = w.t === EXT ? EXT/2 : 0;     // extend exterior walls to close corners
+
+  const piece = (s, e, y0, y1, mat, depth = w.t) => {
+    if (e - s <= 0.001 || y1 - y0 <= 0.001) return;
+    const mid = (s + e) / 2;
+    const m = box(e - s, y1 - y0, depth, mat, ax + dx*mid, baseY + (y0+y1)/2, az + dz*mid, parent);
+    m.rotation.y = rotY;
+  };
+
+  let cursor = -ext;
+  const ops = [...w.openings].sort((p, q) => p.from - q.from);
+  for (const op of ops) {
+    piece(cursor, op.from, 0, CEILING, M.wall);
+    piece(op.from, op.to, 0, op.sill, M.wall);
+    piece(op.from, op.to, op.head, CEILING, M.wall);
+    if (op.type === 'window') piece(op.from, op.to, op.sill, op.head, M.glass, 0.03);
+    cursor = op.to;
+  }
+  piece(cursor, len + ext, 0, CEILING, M.wall);
+}
+
+function floorPatch([x0, z0, x1, z1], y, mat, parent) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(x1-x0, z1-z0), mat);
+  m.rotation.x = -Math.PI/2;
+  m.position.set((x0+x1)/2, y, (z0+z1)/2);
+  m.receiveShadow = true;
+  parent.add(m);
+}
+
+function slabWithHole(topY, hole, parent) {
+  const s = new THREE.Shape();
+  s.moveTo(-EXT/2, -EXT/2); s.lineTo(12+EXT/2, -EXT/2); s.lineTo(12+EXT/2, 9+EXT/2); s.lineTo(-EXT/2, 9+EXT/2);
+  if (hole) {
+    const [x0, z0, x1, z1] = hole, h = new THREE.Path();
+    h.moveTo(x0, z0); h.lineTo(x0, z1); h.lineTo(x1, z1); h.lineTo(x1, z0);
+    s.holes.push(h);
+  }
+  const g = new THREE.ExtrudeGeometry(s, { depth: SLAB, bevelEnabled: false });
+  g.rotateX(Math.PI/2);                    // shape y → world z, extrude downward
+  const m = new THREE.Mesh(g, M.slab);
+  m.position.y = topY;
+  m.castShadow = m.receiveShadow = true;
+  parent.add(m);
+}
+
+function buildStairs({ rect:[x0, z0, x1, z1] }, rise, parent) {
+  const n = 15, stepH = rise/n, run = (z1-z0)/n, w = x1 - x0 - 0.1;
+  for (let i = 0; i < n; i++) {
+    const h = stepH * (i+1);
+    box(w, h, run, M.stair, (x0+x1)/2, h/2, z1 - run*(i+0.5), parent);   // rises toward north
+  }
+}
+
+function addLabel(text, [x0, z0, x1, z1], y, list, parent) {
+  const div = document.createElement('div');
+  div.className = 'label'; div.textContent = text;
+  const o = new CSS2DObject(div);
+  o.position.set((x0+x1)/2, y + 0.3, (z0+z1)/2);
+  parent.add(o); list.push(o);
+}
+
+const levelGroups = [];
+const labels = [];
+
+house.floors.forEach((floor, i) => {
+  const g = new THREE.Group();
+  const baseY = i * (CEILING + SLAB);
+  const lbls = [];
+
+  if (i === 0) box(12+EXT, SLAB, 9+EXT, M.slab, 6, -SLAB/2, 4.5, g);
+  else slabWithHole(baseY, floor.slabHole, g);
+
+  floor.walls.forEach(w => buildWall(w, baseY, g));
+  floor.rooms.forEach(r => {
+    floorPatch(r.rect, baseY + 0.005, r.wet ? M.tile : M.wood, g);
+    addLabel(r.name, r.rect, baseY, lbls, g);
+  });
+  floor.outdoor.forEach(o => {
+    const [x0, z0, x1, z1] = o.rect;
+    if (i === 0) box(x1-x0, 0.1, z1-z0, M.pave, (x0+x1)/2, -0.05, (z0+z1)/2, g);
+    else box(x1-x0, SLAB, z1-z0, M.slab, (x0+x1)/2, baseY - SLAB/2, (z0+z1)/2, g);
+    if (o.railing) {
+      box(x1-x0, 1.0, 0.03, M.glass, (x0+x1)/2, baseY+0.5, z0, g);
+      box(0.03, 1.0, z1-z0, M.glass, x0, baseY+0.5, (z0+z1)/2, g);
+      box(0.03, 1.0, z1-z0, M.glass, x1, baseY+0.5, (z0+z1)/2, g);
+    }
+    addLabel(o.name, o.rect, baseY, lbls, g);
+  });
+  if (floor.stairs) buildStairs(floor.stairs, CEILING + SLAB, g);
+
+  houseGroup.add(g);
+  levelGroups.push(g);
+  labels.push(lbls);
+});
+
+// Flat roof with parapet
+const roof = new THREE.Group();
+const roofY = house.floors.length * (CEILING + SLAB);
+box(12+EXT, SLAB, 9+EXT, M.roof, 6, roofY - SLAB/2 + 0.0, 4.5, roof);
+box(12+EXT, 0.4, EXT, M.wall, 6, roofY+0.2, 0, roof);
+box(12+EXT, 0.4, EXT, M.wall, 6, roofY+0.2, 9, roof);
+box(EXT, 0.4, 9+EXT, M.wall, 0, roofY+0.2, 4.5, roof);
+box(EXT, 0.4, 9+EXT, M.wall, 12, roofY+0.2, 4.5, roof);
+houseGroup.add(roof);
+
+/* =====================================================================
+   4. UI
+   ===================================================================== */
+const $ = id => document.getElementById(id);
+function refresh() {
+  levelGroups[0].visible = $('tGround').checked;
+  levelGroups[1].visible = $('tFirst').checked;
+  roof.visible = $('tRoof').checked;
+  labels.forEach((lbls, i) => lbls.forEach(l => {
+    // show labels only for the top-most visible floor, and only when the roof is off
+    const topVisible = levelGroups.findLastIndex(gr => gr.visible);
+    l.visible = $('tLabels').checked && levelGroups[i].visible && i === topVisible && !roof.visible;
+  }));
+}
+['tGround','tFirst','tRoof','tLabels'].forEach(id => $(id).addEventListener('change', refresh));
+
+function view(pos) { camera.position.set(...pos); controls.target.set(0, 2, 0); controls.update(); }
+$('vExt').onclick = () => view([-16, 11, 18]);
+$('vTop').onclick = () => { $('tRoof').checked = false; refresh(); view([0, 26, 0.01]); };
+
+view([-16, 11, 18]);
+refresh();
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight); labelRenderer.setSize(innerWidth, innerHeight);
+});
+
+renderer.setAnimationLoop(() => {
+  controls.update();
+  renderer.render(scene, camera);
+  labelRenderer.render(scene, camera);
+});
+</script>
+</body>
+</html>

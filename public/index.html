@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en" class="is-loading">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blueline – Log in</title>
+<link rel="icon" href="/img/logo.svg">
+<link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+<div class="auth-wrap">
+  <div class="card auth">
+    <div class="brand"><span class="logo"></span> Blueline</div>
+    <p class="muted">Turn floor plans into 3D models your clients can review.</p>
+    <div class="tabs">
+      <button id="tabLogin" class="on">Log in</button>
+      <button id="tabRegister">Create account</button>
+    </div>
+    <form id="form">
+      <div id="regFields" hidden>
+        <label for="name">Your name</label>
+        <input id="name" autocomplete="name">
+        <label for="firm">Firm (optional)</label>
+        <input id="firm" autocomplete="organization">
+      </div>
+      <label for="email">Email</label>
+      <input id="email" type="email" autocomplete="email" required>
+      <label for="password">Password</label>
+      <input id="password" type="password" autocomplete="current-password" required minlength="8">
+      <div class="error" id="err"></div>
+      <button class="btn primary" style="width:100%;margin-top:6px" id="submit">Log in</button>
+    </form>
+  </div>
+</div>
+<script type="module">
+import { api, ready } from '/js/common.js';
+const $ = id => document.getElementById(id);
+let mode = 'login';
+
+api('/api/me', { allow401: true }).then(() => location.href = '/dashboard').catch(() => ready());
+
+function setMode(m) {
+  mode = m;
+  $('tabLogin').classList.toggle('on', m === 'login');
+  $('tabRegister').classList.toggle('on', m === 'register');
+  $('regFields').hidden = m !== 'register';
+  $('name').required = m === 'register';
+  $('submit').textContent = m === 'login' ? 'Log in' : 'Create account';
+  $('password').autocomplete = m === 'login' ? 'current-password' : 'new-password';
+  $('err').textContent = '';
+}
+$('tabLogin').onclick = () => setMode('login');
+$('tabRegister').onclick = () => setMode('register');
+
+$('form').onsubmit = async e => {
+  e.preventDefault();
+  $('err').textContent = '';
+  $('submit').disabled = true;
+  try {
+    const body = { email: $('email').value, password: $('password').value };
+    if (mode === 'register') Object.assign(body, { name: $('name').value, firm: $('firm').value });
+    await api(mode === 'login' ? '/api/login' : '/api/register', { json: body, allow401: true });
+    location.href = '/dashboard';
+  } catch (err) { $('err').textContent = err.message; }
+  $('submit').disabled = false;
+};
+</script>
+</body>
+</html>

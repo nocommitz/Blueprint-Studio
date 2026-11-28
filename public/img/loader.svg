@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <style>
+    .grid { stroke: #4a76b3; stroke-width: .8; opacity: 0; animation: fade 2.4s ease-in-out infinite; }
+    .wall { fill: none; stroke: #fff; stroke-width: 4; stroke-linecap: square;
+            stroke-dasharray: 130; stroke-dashoffset: 130; animation: draw 2.4s ease-in-out infinite; }
+    .w2 { stroke-dasharray: 30; stroke-dashoffset: 30; animation-name: draw2; }
+    .door { fill: #fff; opacity: 0; animation: pop 2.4s ease-in-out infinite; }
+    @keyframes draw  { 0% { stroke-dashoffset: 130 } 45%, 80% { stroke-dashoffset: 0 } 100% { stroke-dashoffset: -130 } }
+    @keyframes draw2 { 0%, 25% { stroke-dashoffset: 30 } 55%, 80% { stroke-dashoffset: 0 } 100% { stroke-dashoffset: -30 } }
+    @keyframes fade  { 0% { opacity: 0 } 30%, 80% { opacity: 1 } 100% { opacity: 0 } }
+    @keyframes pop   { 0%, 50% { opacity: 0 } 60%, 80% { opacity: 1 } 100% { opacity: 0 } }
+  </style>
+  <rect width="64" height="64" rx="12" fill="#1f4e8c"/>
+  <path class="grid" d="M16 0V64M32 0V64M48 0V64M0 16H64M0 32H64M0 48H64"/>
+  <path class="wall" d="M17 47V17H47V47H31"/>
+  <path class="wall w2" d="M17 31H25V47"/>
+  <rect class="door" x="25.5" y="41" width="4" height="4"/>
+</svg>
