@@ -59,7 +59,7 @@ export function parsePlan(img, texts = [], opts = {}) {
     if (L != null && R != null) ratios.push((R - L) / a);
     if (U != null && D != null) ratios.push((D - U) / b);
   }
-  if (ratios.length >= 2) ppm = median(ratios);
+  if (ratios.length >= 2) ppm = consensus(ratios);
   if (opts.widthM) ppm = (bb.x1 - bb.x0) / opts.widthM;
   if (!ppm) throw new Error('Could not work out the scale. Enter the overall building width.');
 
@@ -225,6 +225,16 @@ export function parsePlan(img, texts = [], opts = {}) {
 // ---------------------------------------------------------------- helpers
 function inside(t, bb) { return t.x > bb.x0 && t.x < bb.x1 && t.y > bb.y0 && t.y < bb.y1; }
 function median(a) { const s = [...a].sort((p, q) => p - q); return s[s.length >> 1]; }
+// the value most measurements agree on (within 6%); rays that slip through a doorway
+// come out too big, so ties go to the smaller value
+function consensus(a) {
+  let best = null;
+  for (const v of a) {
+    const group = a.filter(u => Math.abs(u - v) <= v * 0.06);
+    if (!best || group.length > best.length || (group.length === best.length && v < best.v)) best = Object.assign(group, { v });
+  }
+  return median(best);
+}
 
 function integral(m, W, H) {
   const I = new Int32Array((W + 1) * (H + 1));
@@ -259,7 +269,7 @@ function ray(m, W, H, x, y, dx, dy) {
   }
 }
 function largestComponent(m, W, H) {
-  const seen = new Uint8Array(W * H); let best = null;
+  const seen = new Uint8Array(W * H), comps = [];
   for (let s = 0; s < W * H; s++) {
     if (!m[s] || seen[s]) continue;
     const q = [s]; seen[s] = 1;
@@ -274,7 +284,21 @@ function largestComponent(m, W, H) {
         if (m[n] && !seen[n]) { seen[n] = 1; q.push(n); }
       }
     }
-    if (!best || q.length > best.size) best = { size: q.length, x0, y0, x1, y1 };
+    comps.push({ size: q.length, x0, y0, x1, y1 });
+  }
+  if (!comps.length) return null;
+  comps.sort((a, b) => b.size - a.size);
+  // door openings can cut the walls into separate pieces: merge big pieces that
+  // mostly sit over the main one (not side tables, legends or other drawings)
+  const main = comps[0], best = { ...main };
+  const area = c => (c.x1 - c.x0 + 1) * (c.y1 - c.y0 + 1);
+  for (const c of comps.slice(1)) {
+    if (c.size < main.size * 0.25) break;
+    const ix = Math.min(c.x1, main.x1) - Math.max(c.x0, main.x0) + 1;
+    const iy = Math.min(c.y1, main.y1) - Math.max(c.y0, main.y0) + 1;
+    if (ix <= 0 || iy <= 0 || (ix * iy) / area(c) < 0.5) continue;
+    best.x0 = Math.min(best.x0, c.x0); best.y0 = Math.min(best.y0, c.y0);
+    best.x1 = Math.max(best.x1, c.x1); best.y1 = Math.max(best.y1, c.y1);
   }
   return best;
 }
