@@ -3,24 +3,39 @@
 // Two kinds of view:
 //   'outside'      the whole house with roof
 //   floor index    one floor on its own, walls cut at waist height so the layout reads like the plan
+//
+// Floors show the architect's own drawing (when the upload kept a copy), with each room
+// tinted its own soft colour, so a floor reads like a coloured plan.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 const CEILING = 2.7, SLAB = 0.2, LEVEL = CEILING + SLAB;
 const SILL = 0.9, HEAD = 2.1, RAIL = 1.0, CUT = 1.2;
 
+const BG = '#eef1f5', GROUND = '#e3e8df';
+const COLOR = {
+  wall: 0xf4f1ec, cap: 0x2d323a, slab: 0xd6d1c8, roof: 0x9aa2ab, parapet: 0xe2ded7,
+  pave: 0xd9d0c2, stair: 0xb38b5d, glassCap: 0x3d8bfd,
+};
+// soft room colours: neighbouring rooms get different ones
+const TINTS = ['#f5e4c3', '#d9ead2', '#d6e5f3', '#f3dbdb', '#e4ddf0', '#f6edd2', '#d2ebe6', '#eedfcf'];
+const WET = '#cfe4f2', DOOR = '#e6d9c3', SMALL = '#ebe6dd';
+
 export function createViewer(container) {
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0xf3f5f8);
+  scene.background = new THREE.Color(BG);
 
-  const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 500);
+  const camera = new THREE.PerspectiveCamera(35, 1, 0.1, 3000);
   const renderer = new THREE.WebGLRenderer({ antialias: true });
-  renderer.setPixelRatio(devicePixelRatio);
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMapping = THREE.NeutralToneMapping;
   container.appendChild(renderer.domElement);
+  const maxTex = Math.min(4096, renderer.capabilities.maxTextureSize);
+  const aniso = renderer.capabilities.getMaxAnisotropy();
 
   const labelRenderer = new CSS2DRenderer();
   Object.assign(labelRenderer.domElement.style, { position: 'absolute', top: '0', left: '0', pointerEvents: 'none' });
@@ -29,47 +44,39 @@ export function createViewer(container) {
 
   const controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
-  controls.maxPolarAngle = Math.PI * 0.48;
-  controls.minDistance = 4;
-  controls.maxDistance = 80;
+  controls.maxPolarAngle = Math.PI * 0.47;
 
-  // soft, even light so interiors are not lost in shadow
-  scene.add(new THREE.HemisphereLight(0xffffff, 0xb8c2b0, 2.2));
-  const sun = new THREE.DirectionalLight(0xffffff, 1.6);
-  sun.position.set(-8, 30, 14);
+  // soft, even light so interiors are not lost in shadow; the sun gives depth
+  scene.add(new THREE.HemisphereLight(0xffffff, 0xd2d7cc, 1.9));
+  const fill = new THREE.DirectionalLight(0xe6eef9, 0.55);
+  fill.position.set(1, 0.8, -1);
+  scene.add(fill);
+  const sun = new THREE.DirectionalLight(0xfff6ea, 2.6);
   sun.castShadow = true;
   sun.shadow.mapSize.set(2048, 2048);
-  sun.shadow.radius = 4;
-  sun.shadow.bias = -0.0005;
-  Object.assign(sun.shadow.camera, { left: -18, right: 18, top: 18, bottom: -18, near: 1, far: 80 });
-  scene.add(sun);
+  sun.shadow.bias = -0.0004;
+  sun.shadow.normalBias = 0.02;
+  scene.add(sun, sun.target);
 
-  const ground = new THREE.Mesh(new THREE.CircleGeometry(30, 64), new THREE.MeshStandardMaterial({ color: 0xdfe6d8 }));
-  ground.rotation.x = -Math.PI / 2; ground.position.y = -SLAB - 0.01; ground.receiveShadow = true;
-  scene.add(ground);
-  const grid = new THREE.GridHelper(60, 60, 0xcfd6c8, 0xd6ddd0);
-  grid.position.y = -SLAB;
-  scene.add(grid);
+  // ground: fades into the background; a shadow catcher on top takes the house's shadow
+  const groundMat = new THREE.MeshBasicMaterial({ toneMapped: false });
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), groundMat);
+  ground.rotation.x = -Math.PI / 2; ground.position.y = -SLAB - 0.02;
+  const shadowCatcher = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShadowMaterial({ opacity: 0.2 }));
+  shadowCatcher.rotation.x = -Math.PI / 2; shadowCatcher.position.y = -SLAB - 0.01; shadowCatcher.receiveShadow = true;
+  scene.add(ground, shadowCatcher);
 
-  const std = (color, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.9, ...extra });
+  const std = (opts = {}) => new THREE.MeshStandardMaterial({ roughness: 0.9, ...opts });
   const M = {
-    wall: std(0xf7f5f1),
-    cap: std(0x2b2f36),               // wall tops, dark like the lines on a plan
-    slab: std(0xe2ded6),
-    wood: std(0xd9b98c),
-    tile: std(0xbfd6ea),
-    pave: std(0xcfc6b8),
-    stair: std(0xa07d55),
-    roof: std(0x5b6169),
-    glass: new THREE.MeshStandardMaterial({ color: 0x5fa8ff, transparent: true, opacity: 0.4, roughness: 0.05, depthWrite: false }),
-    glassCap: std(0x3d8bfd),          // window tops in cut view, blue like the plan
+    solid: std({ vertexColors: true }),       // walls, roof, stairs: colour per face
+    // slabs sit a hair behind walls where they overlap, so wall/slab joins show no cracks
+    slab: std({ vertexColors: true, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 2 }),
+    glass: new THREE.MeshStandardMaterial({ color: 0x8cc4ff, transparent: true, opacity: 0.35, roughness: 0.05, metalness: 0.1, depthWrite: false }),
   };
-  const wallMats = [M.wall, M.wall, M.cap, M.wall, M.wall, M.wall];     // BoxGeometry face order: +x −x +y −y +z −z
-  const windowMats = [M.glass, M.glass, M.glassCap, M.glass, M.glass, M.glass];
 
   const house = new THREE.Group();
   scene.add(house);
-  let floors = [], labels = [];
+  let floors = [], labels = [], plans = [], span = 12, loadId = 0;
   const state = { view: 'outside', fullWalls: false, labels: true };
 
   // The canvas is sized by CSS (100% of the container) and never pushes the layout,
@@ -87,24 +94,45 @@ export function createViewer(container) {
   new ResizeObserver(() => requestAnimationFrame(resize)).observe(container);
   resize();
 
-  renderer.setAnimationLoop(() => {
+  // camera moves between views glide instead of jumping
+  let glide = null;
+  renderer.setAnimationLoop(now => {
+    if (glide) {
+      const t = Math.min(1, (now - glide.t0) / 650), k = t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2;
+      camera.position.lerpVectors(glide.p0, glide.p1, k);
+      controls.target.lerpVectors(glide.q0, glide.q1, k);
+      if (t === 1) glide = null;
+    }
     controls.update();
     renderer.render(scene, camera);
     labelRenderer.render(scene, camera);
   });
 
   function clear() {
-    house.traverse(o => { if (o.geometry) o.geometry.dispose(); if (o.element) o.element.remove(); });
+    house.traverse(o => {
+      if (o.geometry) o.geometry.dispose();
+      if (o.material?.map) { o.material.map.dispose(); o.material.dispose(); }
+      if (o.element) o.element.remove();
+    });
     house.clear();
     labels = [];
   }
 
-  /** list: [{ name, model }] ordered bottom → top */
+  /** list: [{ name, model, planUrl? }] ordered bottom → top */
   function load(list) {
     floors = list.filter(f => f.model);
+    plans = floors.map(() => null);
     state.view = 'outside';
     build();
-    frame();
+    frame(false);
+    // the drawings arrive after the model: add them to the floors when they load
+    const id = ++loadId;
+    floors.forEach((f, i) => {
+      if (!f.planUrl) return;
+      const img = new Image();
+      img.src = f.planUrl;
+      img.decode().then(() => { if (id === loadId) { plans[i] = img; build(); } }, () => {});
+    });
   }
 
   function build() {
@@ -113,9 +141,10 @@ export function createViewer(container) {
     const single = state.view !== 'outside';
     const wallTop = single && !state.fullWalls ? CUT : CEILING;
     const show = single ? [state.view] : floors.map((_, i) => i);
+    const solid = new Batch(), slabs = new Batch(), glass = new Batch();
+    const J = 0.012;   // walls reach this far into the slabs above and below: no hairline gaps
 
     for (const i of show) {
-      const g = new THREE.Group();
       const m = floors[i].model;
       const baseY = single ? 0 : i * LEVEL;
       const below = floors[i - 1]?.model, above = floors[i + 1]?.model;
@@ -130,32 +159,34 @@ export function createViewer(container) {
         return x > hole.x0 && x < hole.x1 && z > hole.z0 && z < hole.z1;
       };
       const rects = test => mergeRects(m.cols, m.rows, (c, r) => test(at(c, r), c, r));
-      const boxR = (R, y0, y1, mat) => box(
-        (R.c1 - R.c0) * cell, y1 - y0, (R.r1 - R.r0) * cell, mat,
-        (cx(R.c0) + cx(R.c1)) / 2, baseY + (y0 + y1) / 2, (cz(R.r0) + cz(R.r1)) / 2, g);
+      const boxR = (batch, R, y0, y1, top, side = top) => batch.box(
+        (R.c1 - R.c0) * cell, y1 - y0, (R.r1 - R.r0) * cell,
+        (cx(R.c0) + cx(R.c1)) / 2, baseY + (y0 + y1) / 2, (cz(R.r0) + cz(R.r1)) / 2, top, side);
 
-      for (const R of rects((t, c, r) => 'WGDfw'.includes(t) && !inHole(c, r))) boxR(R, -SLAB, 0, M.slab);
-      for (const R of rects((t, c, r) => t === 'f' && !inHole(c, r))) boxR(R, 0, 0.02, M.wood);
-      for (const R of rects((t, c, r) => t === 'w' && !inHole(c, r))) boxR(R, 0, 0.02, M.tile);
-      for (const R of rects((t, c, r) => t === 'D' && !inHole(c, r))) boxR(R, 0, 0.02, M.wood);
+      // slab under the whole footprint, then the floor itself: one sheet with the drawing on it
+      const foot = footprint(m);
+      for (const R of rects((t, c, r) => foot[r * m.cols + c] && t !== 'o' && !inHole(c, r))) boxR(slabs, R, -SLAB, 0, COLOR.slab);
+      house.add(floorSheet(m, plans[i], baseY, inHole));
 
-      for (const R of rects(t => t === 'W')) boxR(R, 0, wallTop, wallMats);
+      const wTop = single ? wallTop : wallTop + J;
+      for (const R of rects(t => t === 'W')) boxR(solid, R, -J, wTop, COLOR.cap, COLOR.wall);
       for (const R of rects(t => t === 'G')) {
-        boxR(R, 0, SILL, M.wall);
-        boxR(R, SILL, Math.min(HEAD, wallTop), wallTop <= HEAD ? windowMats : M.glass);
-        if (wallTop > HEAD) boxR(R, HEAD, wallTop, wallMats);
+        boxR(solid, R, -J, SILL, COLOR.wall);
+        boxR(glass, R, SILL, Math.min(HEAD, wallTop));
+        if (wallTop <= HEAD) boxR(solid, R, wallTop - 0.01, wallTop, COLOR.glassCap);   // blue like the plan
+        else boxR(solid, R, HEAD, wTop, COLOR.cap, COLOR.wall);
       }
-      if (wallTop > HEAD) for (const R of rects(t => t === 'D')) boxR(R, HEAD, wallTop, wallMats);
+      if (wallTop > HEAD) for (const R of rects(t => t === 'D')) boxR(solid, R, HEAD, wTop, COLOR.cap, COLOR.wall);
 
-      if (i === 0) for (const R of rects(t => t === 'o')) boxR(R, -SLAB, -0.06, M.pave);
+      if (i === 0) for (const R of rects(t => t === 'o')) boxR(solid, R, -SLAB, -0.06, COLOR.pave);
       else {
-        for (const R of rects(t => t === 'o')) boxR(R, -SLAB, 0, M.slab);
+        for (const R of rects(t => t === 'o')) boxR(slabs, R, -SLAB, 0, COLOR.slab);
         const edge = (c, r) => [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dc, dr]) => at(c + dc, r + dr) === '.');
-        for (const R of rects((t, c, r) => t === 'o' && edge(c, r))) boxR(R, 0, RAIL, M.glass);
+        for (const R of rects((t, c, r) => t === 'o' && edge(c, r))) boxR(glass, R, 0, RAIL);
       }
 
       const up = above ? (m.stairs.find(s => s.dir !== 'down') || above.stairs.find(s => s.dir !== 'up')) : null;
-      if (up) buildStairs(up, above, baseY, single ? wallTop : LEVEL, g);
+      if (up) buildStairs(up, above, baseY, single ? wallTop : LEVEL, solid);
 
       if (single) for (const room of m.rooms) {
         const div = document.createElement('div');
@@ -164,25 +195,122 @@ export function createViewer(container) {
         if (room.dims) div.append(Object.assign(document.createElement('span'), { textContent: room.dims }));
         const o = new CSS2DObject(div);
         o.position.set(room.x, baseY + 0.1, room.z);
-        g.add(o); labels.push(o);
+        house.add(o); labels.push(o);
       }
-      house.add(g);
     }
 
     if (!single) {
+      // flat roof: one sheet over the top floor, edged with a low parapet
       const top = floors[floors.length - 1].model, ry = floors.length * LEVEL;
-      for (const R of mergeRects(top.cols, top.rows, (c, r) => 'WGDfw'.includes(top.grid[r][c])))
-        box((R.c1 - R.c0) * top.cell, SLAB, (R.r1 - R.r0) * top.cell, M.roof,
-          top.origin.x + (R.c0 + R.c1) / 2 * top.cell, ry - SLAB / 2, top.origin.z + (R.r0 + R.r1) / 2 * top.cell, house);
+      const foot = footprint(top);
+      const inside = (c, r) => c >= 0 && r >= 0 && c < top.cols && r < top.rows && foot[r * top.cols + c] === 1 && top.grid[r][c] !== 'o';
+      house.add(maskSheet(top, inside, COLOR.roof, ry - 0.01));
+      const t = Math.round(0.25 / top.cell);
+      const rim = (c, r) => inside(c, r) && !(inside(c - t, r) && inside(c + t, r) && inside(c, r - t) && inside(c, r + t));
+      for (const R of mergeRects(top.cols, top.rows, rim))
+        solid.box((R.c1 - R.c0) * top.cell, SLAB + 0.3 + J, (R.r1 - R.r0) * top.cell,
+          top.origin.x + (R.c0 + R.c1) / 2 * top.cell, ry - SLAB - J + (SLAB + 0.3 + J) / 2, top.origin.z + (R.r0 + R.r1) / 2 * top.cell,
+          COLOR.parapet, COLOR.wall);
     }
+
+    for (const [batch, mat] of [[solid, M.solid], [slabs, M.slab]]) {
+      const mesh = batch.mesh(mat);
+      if (mesh) { mesh.castShadow = mesh.receiveShadow = true; house.add(mesh); }
+    }
+    const g = glass.mesh(M.glass);
+    if (g) house.add(g);
 
     const base = floors[0].model;
     house.position.set(-base.widthM / 2, 0, -base.depthM / 2);
+    span = Math.max(base.widthM, base.depthM, 6);
+    placeSunAndGround();
     applyLabels();
   }
 
+  // The floor of one level: room colours, the drawing multiplied over them, cut to the floor cells.
+  function floorSheet(m, plan, baseY, inHole) {
+    const { cols, rows, cell } = m;
+    const rooms = roomColours(m), foot = footprint(m), gap = [233, 228, 220];
+    const tint = document.createElement('canvas');
+    tint.width = cols; tint.height = rows;
+    const tc = tint.getContext('2d'), img = tc.createImageData(cols, rows);
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+      const k = r * cols + c, col = rooms[k] || (foot[k] && !'WGo'.includes(m.grid[r][c]) ? gap : null);
+      if (!col || inHole(c, r)) continue;
+      img.data[4 * k] = col[0]; img.data[4 * k + 1] = col[1]; img.data[4 * k + 2] = col[2]; img.data[4 * k + 3] = 255;
+    }
+    tc.putImageData(img, 0, 0);
+
+    // texture size: the drawing's own size, or 6 px per cell without one
+    let w = plan ? plan.naturalWidth : cols * 6, h = plan ? plan.naturalHeight : rows * 6;
+    const k = Math.min(1, maxTex / Math.max(w, h));
+    w = Math.round(w * k); h = Math.round(h * k);
+    const out = document.createElement('canvas');
+    out.width = w; out.height = h;
+    const o = out.getContext('2d');
+    o.imageSmoothingEnabled = false;
+    o.drawImage(tint, 0, 0, w, h);
+    if (plan) {
+      o.imageSmoothingEnabled = true;
+      o.globalCompositeOperation = 'multiply';
+      o.drawImage(plan, 0, 0, w, h);
+      o.drawImage(plan, 0, 0, w, h);                         // twice: CAD hairlines are faint
+      o.globalCompositeOperation = 'destination-in';       // keep the drawing only on the floor
+      o.imageSmoothingEnabled = false;
+      o.drawImage(tint, 0, 0, w, h);
+    }
+    const tex = new THREE.CanvasTexture(out);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = aniso;
+    const sheet = new THREE.Mesh(
+      new THREE.PlaneGeometry(cols * cell, rows * cell),
+      new THREE.MeshStandardMaterial({ map: tex, alphaTest: 0.5, roughness: 0.95 }));
+    sheet.rotation.x = -Math.PI / 2;
+    sheet.position.set(m.origin.x + cols * cell / 2, baseY + 0.012, m.origin.z + rows * cell / 2);
+    sheet.receiveShadow = true;
+    return sheet;
+  }
+
+  // a flat sheet of one colour over the cells where test(c, r) holds
+  function maskSheet(m, test, color, y) {
+    const { cols, rows, cell } = m;
+    const c = document.createElement('canvas');
+    c.width = cols; c.height = rows;
+    const g = c.getContext('2d'), img = g.createImageData(cols, rows);
+    for (let r = 0; r < rows; r++) for (let x = 0; x < cols; x++) {
+      const k = 4 * (r * cols + x);
+      if (test(x, r)) img.data[k] = img.data[k + 1] = img.data[k + 2] = img.data[k + 3] = 255;
+    }
+    g.putImageData(img, 0, 0);
+    const tex = new THREE.CanvasTexture(c);
+    tex.magFilter = THREE.NearestFilter; tex.minFilter = THREE.LinearFilter; tex.generateMipmaps = false;
+    const sheet = new THREE.Mesh(new THREE.PlaneGeometry(cols * cell, rows * cell),
+      new THREE.MeshStandardMaterial({ color, map: tex, alphaTest: 0.5, roughness: 0.95 }));
+    sheet.rotation.x = -Math.PI / 2;
+    sheet.position.set(m.origin.x + cols * cell / 2, y, m.origin.z + rows * cell / 2);
+    sheet.castShadow = sheet.receiveShadow = true;
+    return sheet;
+  }
+
+  // sun and shadow box sized to the building; ground sized to match
+  function placeSunAndGround() {
+    const c = new THREE.Vector3(0, 0, 0), r = span * 0.75 + 2;
+    sun.position.set(c.x - span * 0.8, span * 0.75 + 8, c.z + span * 0.45);   // low enough to light one face more than the other
+    sun.target.position.copy(c);
+    Object.assign(sun.shadow.camera, { left: -r, right: r, top: r, bottom: -r, near: 0.5, far: span * 4 + 40 });
+    sun.shadow.camera.updateProjectionMatrix();
+    const size = Math.max(80, span * 5);
+    if (ground.userData.size !== size) {
+      ground.userData.size = size;
+      groundMat.map?.dispose();
+      groundMat.map = groundTexture(size, span);
+      groundMat.needsUpdate = true;
+      ground.scale.set(size, size, 1); shadowCatcher.scale.set(size, size, 1);
+    }
+  }
+
   // stairs rise toward the end that opens onto the floor above; cut at `maxH` in floor view
-  function buildStairs(s, above, baseY, maxH, parent) {
+  function buildStairs(s, above, baseY, maxH, batch) {
     const along = s.axis === 'z';
     const lo = along ? s.z0 : s.x0, hi = along ? s.z1 : s.x1;
     const score = p => sampleFloor(above, along ? (s.x0 + s.x1) / 2 : p, along ? p : (s.z0 + s.z1) / 2);
@@ -194,8 +322,8 @@ export function createViewer(container) {
     for (let k = 0; k < n; k++) {
       const h = Math.min(rise * (k + 1), maxH);
       const p = topAtLo ? hi - run * (k + 0.5) : lo + run * (k + 0.5);
-      if (along) box(width, h, run, M.stair, mid, baseY + h / 2, p, parent);
-      else box(run, h, width, M.stair, p, baseY + h / 2, mid, parent);
+      if (along) batch.box(width, h, run, mid, baseY + h / 2, p, COLOR.stair);
+      else batch.box(run, h, width, p, baseY + h / 2, mid, COLOR.stair);
     }
   }
 
@@ -206,31 +334,39 @@ export function createViewer(container) {
     return n;
   }
 
-  function box(w, h, d, mat, x, y, z, parent) {
-    if (w <= 0 || h <= 0 || d <= 0) return;
-    const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
-    mesh.position.set(x, y, z);
-    const glass = mat === M.glass;
-    mesh.castShadow = !glass;
-    mesh.receiveShadow = !glass;
-    parent.add(mesh);
-  }
-
   function applyLabels() {
     for (const l of labels) { l.visible = state.labels; l.element.style.display = state.labels ? '' : 'none'; }
   }
 
-  function frame() {
+  // Fit what is on show into the window, seen from a fixed direction.
+  function frame(animate = true) {
     const base = floors[0]?.model;
-    const size = base ? Math.max(base.widthM, base.depthM) : 12;
-    if (state.view === 'outside') {
-      const h = floors.length * LEVEL;
-      camera.position.set(-size * 1.1, h + size * 0.6, size * 1.3);
-      controls.target.set(0, h / 2.5, 0);
-    } else {
-      camera.position.set(-size * 0.25, size * 1.25, size * 0.95);   // high, angled look-down
-      controls.target.set(0, 0, 0.3);
-    }
+    if (!base) return;
+    const single = state.view !== 'outside';
+    const w = base.widthM, d = base.depthM;
+    const h = single ? (state.fullWalls ? CEILING : CUT) : floors.length * LEVEL;
+    // look across the short side so a long building fills a wide window
+    const deep = d > w * 1.15;
+    const dir = single ? new THREE.Vector3(-0.15, 1.45, 1) : new THREE.Vector3(-0.75, 0.62, 1);
+    if (deep) dir.set(dir.z, dir.y, -dir.x * 1);
+    dir.normalize();
+    const target = new THREE.Vector3(0, h * (single ? 0.15 : 0.4), 0);
+    const corners = [];
+    for (const x of [-w / 2, w / 2]) for (const y of [-SLAB, h]) for (const z of [-d / 2, d / 2]) corners.push(new THREE.Vector3(x, y, z));
+    // closest distance at which every corner is on screen (top kept clear for the toolbar)
+    const cam = camera.clone(), v = new THREE.Vector3();
+    const fits = dist => {
+      cam.position.copy(target).addScaledVector(dir, dist);
+      cam.lookAt(target); cam.updateMatrixWorld();
+      return corners.every(p => { v.copy(p).project(cam); return v.z < 1 && Math.abs(v.x) < 0.9 && v.y > -0.88 && v.y < 0.74; });
+    };
+    let lo = 1, hi = 4000;
+    for (let it = 0; it < 40; it++) { const mid = (lo + hi) / 2; if (fits(mid)) hi = mid; else lo = mid; }
+    const pos = target.clone().addScaledVector(dir, hi);
+    controls.maxDistance = hi * 3;
+    controls.minDistance = Math.max(1.5, span * 0.04);
+    if (animate) glide = { t0: performance.now(), p0: camera.position.clone(), p1: pos, q0: controls.target.clone(), q1: target };
+    else { glide = null; camera.position.copy(pos); controls.target.copy(target); }
     controls.update();
   }
 
@@ -241,8 +377,118 @@ export function createViewer(container) {
     setView(v) { state.view = v; build(); frame(); },
     setFullWalls(v) { state.fullWalls = v; if (state.view !== 'outside') build(); },
     setLabels(v) { state.labels = v; applyLabels(); },
-    resetCamera: frame,
+    resetCamera: () => frame(),
   };
+}
+
+// Boxes collected into one mesh (one draw call). Each box gets a colour for its top face
+// and one for its sides, so wall tops can be dark like the lines on a plan.
+class Batch {
+  constructor() { this.parts = []; }
+  box(w, h, d, x, y, z, top = 0xffffff, side = top) {
+    if (w <= 0 || h <= 0 || d <= 0) return;
+    const g = new THREE.BoxGeometry(w, h, d);
+    g.translate(x, y, z);
+    const a = new THREE.Color(top), b = new THREE.Color(side), col = new Float32Array(72);
+    for (let v = 0; v < 24; v++) (v >= 8 && v < 12 ? a : b).toArray(col, v * 3);   // vertices 8–11: the +y face
+    g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    this.parts.push(g);
+  }
+  mesh(mat) {
+    if (!this.parts.length) return null;
+    const g = mergeGeometries(this.parts);
+    for (const p of this.parts) p.dispose();
+    return new THREE.Mesh(g, mat);
+  }
+}
+
+// The building's footprint: 1 for every cell the outside can't reach (walls, floors and any
+// gaps between them), 0 outside. Outdoor terraces ('o') count as outside.
+const footCache = new WeakMap();
+function footprint(m) {
+  if (footCache.has(m)) return footCache.get(m);
+  const { cols, rows, grid } = m, N = cols * rows;
+  const open = k => !'WGDfw'.includes(grid[(k / cols) | 0][k % cols]);
+  const out = new Uint8Array(N).fill(1), q = [];
+  for (let c = 0; c < cols; c++) q.push(c, (rows - 1) * cols + c);
+  for (let r = 0; r < rows; r++) q.push(r * cols, r * cols + cols - 1);
+  for (const k of q) out[k] = 0;
+  for (let h = 0; h < q.length; h++) {
+    const k = q[h], c = k % cols;
+    for (const n of [c > 0 ? k - 1 : -1, c < cols - 1 ? k + 1 : -1, k - cols, k + cols]) {
+      if (n < 0 || n >= N || !out[n] || !open(n)) continue;
+      out[n] = 0; q.push(n);
+    }
+  }
+  footCache.set(m, out);
+  return out;
+}
+
+// Rooms: floor areas closed off by walls and doors. Returns an [r,g,b] per floor cell
+// (null elsewhere); neighbouring rooms get different tints, wet rooms are blue.
+const roomCache = new WeakMap();
+function roomColours(m) {
+  if (roomCache.has(m)) return roomCache.get(m);
+  const { cols, rows, grid } = m, N = cols * rows;
+  const at = k => grid[(k / cols) | 0][k % cols];
+  const lab = new Int32Array(N).fill(-1), rooms = [];
+  for (let s = 0; s < N; s++) {
+    if (lab[s] >= 0 || !'fw'.includes(at(s))) continue;
+    const q = [s], id = rooms.length;
+    lab[s] = id;
+    let wet = 0;
+    for (let h = 0; h < q.length; h++) {
+      const k = q[h], c = k % cols;
+      if (at(k) === 'w') wet++;
+      for (const n of [c > 0 ? k - 1 : -1, c < cols - 1 ? k + 1 : -1, k - cols, k + cols]) {
+        if (n < 0 || n >= N || lab[n] >= 0 || !'fw'.includes(at(n))) continue;
+        lab[n] = id; q.push(n);
+      }
+    }
+    rooms.push({ size: q.length, wet: wet > q.length / 2, near: new Set() });
+  }
+  // rooms facing each other across a wall or door (within 0.6 m) are neighbours
+  const reach = Math.round(0.6 / m.cell);
+  for (let k = 0; k < N; k++) {
+    if (!'WGD'.includes(at(k))) continue;
+    const c = k % cols, r = (k / cols) | 0;
+    for (const [dc, dr] of [[1, 0], [0, 1]]) {
+      let a = -1, b = -1;
+      for (let s = 1; s <= reach && a < 0; s++) { const cc = c - dc * s, rr = r - dr * s; if (cc >= 0 && rr >= 0) a = lab[rr * cols + cc]; }
+      for (let s = 1; s <= reach && b < 0; s++) { const cc = c + dc * s, rr = r + dr * s; if (cc < cols && rr < rows) b = lab[rr * cols + cc]; }
+      if (a >= 0 && b >= 0 && a !== b) { rooms[a].near.add(b); rooms[b].near.add(a); }
+    }
+  }
+  const rgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+  const minSize = Math.round(0.8 / (m.cell * m.cell));                // under 0.8 m²: a cupboard or a gap
+  const order = rooms.map((_, i) => i).sort((p, q) => rooms[q].size - rooms[p].size);
+  for (const i of order) {
+    const R = rooms[i];
+    if (R.wet) { R.col = rgb(WET); continue; }
+    if (R.size < minSize) { R.col = rgb(SMALL); continue; }
+    const used = new Set([...R.near].map(j => rooms[j].tint));
+    R.tint = TINTS.findIndex((_, t) => !used.has(t));
+    if (R.tint < 0) R.tint = i % TINTS.length;
+    R.col = rgb(TINTS[R.tint]);
+  }
+  const out = new Array(N).fill(null), door = rgb(DOOR);
+  for (let k = 0; k < N; k++) out[k] = lab[k] >= 0 ? rooms[lab[k]].col : at(k) === 'D' ? door : null;
+  roomCache.set(m, out);
+  return out;
+}
+
+// Ground texture: GROUND around the house, fading out to the background colour.
+function groundTexture(size, span) {
+  const S = 512, c = document.createElement('canvas');
+  c.width = c.height = S;
+  const g = c.getContext('2d');
+  const fade = g.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2);
+  const inner = Math.min(0.7, (span * 0.8) / size);
+  fade.addColorStop(0, GROUND); fade.addColorStop(inner, GROUND); fade.addColorStop(1, BG);
+  g.fillStyle = fade; g.fillRect(0, 0, S, S);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
 }
 
 // Greedy merge of grid cells into rectangles: [{c0, r0, c1, r1}] (c1/r1 exclusive)

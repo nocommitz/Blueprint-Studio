@@ -112,7 +112,7 @@ async function load() {
     const has3D = p.floors.some(f => f.model);
     $('empty').hidden = has3D; $('toolbar').hidden = !has3D;
     if (!has3D) $('empty').textContent = 'The 3D model is not ready yet.';
-    viewer.load(p.floors);
+    viewer.load(p.floors.map(f => ({ ...f, planUrl: f.has_plan ? `/api/share/${token}/floors/${f.id}/plan` : null })));
     mountToolbar($('toolbar'), viewer);
     first = false;
   }

@@ -33,16 +33,37 @@ export function parsePlan(img, texts = [], opts = {}) {
   }
 
   // thick ink = walls (text, hatching and stair treads are thin and drop out)
-  const thick = open(dark, W, H, 3);
+  // opts.paperPpm: pixels per metre from the PDF page size and drawing scale (e.g. 1:100)
+  // (plans labelled with room sizes keep the original reading)
+  const labelled = texts.filter(t => DIMS_RE.test(t.str)).length >= 2;
+  const pre = (!labelled && opts.paperPpm) || null;
+  let thick, ink = null;
+  if (pre) {
+    // CAD plans draw walls as two thin lines: fill the space between them
+    const solidInk = open(dark, W, H, Math.max(1, Math.min(3, Math.round(0.03 * pre))));
+    // CAD hairlines render faint: any grey ink counts as a line here
+    ink = new Uint8Array(N);
+    for (let i = 0; i < N; i++) ink[i] = Math.max(d[i * ch], d[i * ch + 1], d[i * ch + 2]) < 238 ? 1 : 0;
+    const lw = wallsFromLines(ink, W, H, pre);
+    // hatched walls (any angle): close the hatching up into solid ink
+    const r = Math.max(1, Math.round(0.04 * pre));
+    // (closing also turns words into blobs: keep only long blobs joined to a wall found above)
+    const hatch = open(close(ink, W, H, r), W, H, r + 1);
+    keepJoined(hatch, lw.fill, W, H, 0.8 * pre);
+    for (let i = 0; i < N; i++) { if (lw.glaz[i]) blue[i] = 1; lw.fill[i] |= solidInk[i] | hatch[i]; }
+    thick = lw.fill;
+  } else thick = open(dark, W, H, 3);
 
   // ---- 2. find the building: largest blob of wall + window ink -------------
-  const B = 4, bw = Math.ceil(W / B), bh = Math.ceil(H / B);
+  // (a sheet with several drawings: walls broken by doors are joined across gaps of
+  // about a metre, and the drawing with the most wall wins)
+  const B = pre ? Math.max(4, Math.round(0.2 * pre)) : 4, bw = Math.ceil(W / B), bh = Math.ceil(H / B);
   const blk = new Uint8Array(bw * bh);
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
     const i = y * W + x;
     if (thick[i] || blue[i]) blk[((y / B) | 0) * bw + ((x / B) | 0)] = 1;
   }
-  const comp = largestComponent(blk, bw, bh);
+  const comp = pre ? mostWall(blk, bw, bh, 10) : largestComponent(blk, bw, bh);
   if (!comp) throw new Error('No walls found on this plan.');
   const bb = { x0: comp.x0 * B, y0: comp.y0 * B, x1: (comp.x1 + 1) * B, y1: (comp.y1 + 1) * B };
 
@@ -65,6 +86,7 @@ export function parsePlan(img, texts = [], opts = {}) {
     if (U != null && D != null && D - U > 20) ratios.push((D - U) / b);
   }
   if (ratios.length >= 2) ppm = consensus(ratios);
+  if (!ppm && pre) { ppm = pre; warnings.push(`No room sizes found: scale taken from the drawing (1:${opts.drawingScale || 100}).`); }
   if (opts.widthM) ppm = (bb.x1 - bb.x0) / opts.widthM;
   if (!ppm) throw new Error('Could not work out the scale. Enter the overall building width.');
 
@@ -99,43 +121,94 @@ export function parsePlan(img, texts = [], opts = {}) {
     else if (sO / n >= 0.5) g[k] = C.o;
   }
 
-  // ---- 5. door gaps: short breaks in a straight wall -----------------------
-  const maxGap = Math.round(1.1 / CELL), minArm = Math.round(0.3 / CELL);
-  const isWall = k => g[k] === C.W || g[k] === C.G;
-  const doorCells = [];
-  // along rows (gaps in horizontal walls)
-  for (let r = 0; r < rows; r++) {
-    let c = 0;
-    while (c < cols) {
-      if (!isWall(r * cols + c)) { c++; continue; }
-      let e = c; while (e < cols && isWall(r * cols + e)) e++;      // wall run [c,e)
-      let s = e; while (s < cols && !isWall(r * cols + s)) s++;     // gap [e,s)
-      if (s < cols && s - e <= maxGap && s - e >= 2 && e - c >= minArm) {
-        let e2 = s; while (e2 < cols && isWall(r * cols + e2)) e2++;
-        if (e2 - s >= minArm) for (let x = e; x < s; x++) doorCells.push(r * cols + x);
+  // CAD walls come out a little ragged: close hairline breaks (up to 15 cm) along each wall
+  // and shave off one-cell spurs, so walls read as straight runs
+  if (ink) {
+    const wl = k => g[k] === C.W;
+    for (let pass = 0; pass < 2; pass++) for (const horiz of [true, false]) {
+      const nLines = horiz ? rows : cols, len = horiz ? cols : rows;
+      const at = horiz ? (l, u) => l * cols + u : (l, u) => u * cols + l;
+      for (let l = 0; l < nLines; l++) for (let u = 0; u < len; u++) {
+        if (!wl(at(l, u))) continue;
+        let e = u + 1; while (e < len && g[at(l, e)] !== C.W && g[at(l, e)] !== C.G && e - u <= 4) e++;
+        if (e < len && e - u > 1 && e - u <= 4 && wl(at(l, e))) for (let v = u + 1; v < e; v++) g[at(l, v)] = C.W;
       }
-      c = e === c ? c + 1 : e;
+    }
+    for (let pass = 0; pass < 2; pass++) for (let r = 1; r < rows - 1; r++) for (let c = 1; c < cols - 1; c++) {
+      const k = r * cols + c;
+      if (g[k] !== C.W) continue;
+      const n = [k - 1, k + 1, k - cols, k + cols].filter(j => g[j] === C.W || g[j] === C.G).length;
+      if (n <= 1) g[k] = C['.'];
     }
   }
-  // along columns (gaps in vertical walls)
-  for (let c = 0; c < cols; c++) {
-    let r = 0;
-    while (r < rows) {
-      if (!isWall(r * cols + c)) { r++; continue; }
-      let e = r; while (e < rows && isWall(e * cols + c)) e++;
-      let s = e; while (s < rows && !isWall(s * cols + c)) s++;
-      if (s < rows && s - e <= maxGap && s - e >= 2 && e - r >= minArm) {
-        let e2 = s; while (e2 < rows && isWall(e2 * cols + c)) e2++;
-        if (e2 - s >= minArm) for (let y = e; y < s; y++) doorCells.push(y * cols + c);
+
+  // ---- 5. door gaps: short breaks in a straight wall -----------------------
+  // On CAD sheets a break can also be a stretch of wall the line finder missed: there
+  // the drawing's wall lines carry on across the break, so it becomes wall again.
+  // Only breaks with no lines across them are doors.
+  const maxGap = Math.round(1.1 / CELL), minArm = Math.round(0.3 / CELL);
+  const maxFix = ink ? Math.round(4 / CELL) : 0;
+  const isWall = k => g[k] === C.W || g[k] === C.G;
+  const gaps = [];
+  for (const horiz of [true, false]) {        // horiz: gaps in horizontal walls (scan rows)
+    const nLines = horiz ? rows : cols, len = horiz ? cols : rows;
+    const at = horiz ? (l, u) => l * cols + u : (l, u) => u * cols + l;
+    for (let l = 0; l < nLines; l++) {
+      let u = 0;
+      while (u < len) {
+        if (!isWall(at(l, u))) { u++; continue; }
+        let e = u; while (e < len && isWall(at(l, e))) e++;      // wall run [u,e)
+        let s = e; while (s < len && !isWall(at(l, s))) s++;     // gap [e,s)
+        if (s < len && s - e >= 2 && s - e <= Math.max(maxGap, maxFix) && e - u >= minArm) {
+          let e2 = s; while (e2 < len && isWall(at(l, e2))) e2++;
+          if (e2 - s >= minArm) gaps.push({ horiz, l, e, s, at });
+        }
+        u = e;
       }
-      r = e === r ? r + 1 : e;
+    }
+  }
+  // does a drawn line run right across this gap (within this row/column of cells)?
+  const lined = gp => {
+    const a0 = Math.floor((gp.horiz ? gx0 : gy0) + gp.e * cp), a1 = Math.floor((gp.horiz ? gx0 : gy0) + gp.s * cp);
+    const b0 = Math.floor((gp.horiz ? gy0 : gx0) + gp.l * cp), b1 = Math.floor((gp.horiz ? gy0 : gx0) + (gp.l + 1) * cp);
+    let hit = 0;
+    for (let a = a0; a < a1; a++) for (let b = b0; b < b1; b++) {
+      const x = gp.horiz ? a : b, y = gp.horiz ? b : a;
+      if (x >= 0 && y >= 0 && x < W && y < H && ink[y * W + x]) { hit++; break; }
+    }
+    return a1 > a0 && hit / (a1 - a0) >= 0.9;
+  };
+  // the same break seen on neighbouring rows (across the wall's thickness) is one break
+  const byLine = new Map(), keyOf = (h, l) => (h ? 'h' : 'v') + l;
+  for (const gp of gaps) { const k = keyOf(gp.horiz, gp.l); if (!byLine.has(k)) byLine.set(k, []); byLine.get(k).push(gp); }
+  const done = new Set(), doorCells = [];
+  for (const gp of gaps) {
+    if (done.has(gp)) continue;
+    const band = [gp]; done.add(gp);
+    for (let h = 0; h < band.length; h++) for (const dl of [-1, 1])
+      for (const o of byLine.get(keyOf(band[h].horiz, band[h].l + dl)) || [])
+        if (!done.has(o) && Math.abs(o.e - band[h].e) <= 2 && Math.abs(o.s - band[h].s) <= 2) { done.add(o); band.push(o); }
+    const span = Math.max(...band.map(b => b.s - b.e));
+    if (ink && band.filter(lined).length >= 2) {
+      for (const b of band) for (let u = b.e; u < b.s; u++) g[b.at(b.l, u)] = C.W;
+    } else if (span <= maxGap) {
+      for (const b of band) for (let u = b.e; u < b.s; u++) doorCells.push(b.at(b.l, u));
     }
   }
   // a real door gap is only as thick as the wall: drop fills that are part of wide areas
-  for (const k of doorCells) if (g[k] !== C.o) g[k] = C.D;
+  for (const k of doorCells) if (g[k] !== C.o && g[k] !== C.W) g[k] = C.D;
 
   // ---- 6. inside vs outside (flood from the edge, walls + doors block) -----
   const outside = new Uint8Array(cols * rows);
+  // CAD sheets often leave the outline open (wide openings, walls drawn faintly):
+  // keep the outside flood about a metre away from walls, so gaps up to ~2 m count as closed
+  const sealR = pre ? Math.round(1.0 / CELL) : 0;
+  let seal = null;
+  if (sealR) {
+    const wl = new Uint8Array(cols * rows);
+    for (let k = 0; k < g.length; k++) wl[k] = g[k] === C.W || g[k] === C.G || g[k] === C.D ? 1 : 0;
+    seal = dilate(wl, cols, rows, sealR);
+  }
   const q = [];
   for (let c = 0; c < cols; c++) { q.push(c, (rows - 1) * cols + c); }
   for (let r = 0; r < rows; r++) { q.push(r * cols, r * cols + cols - 1); }
@@ -146,9 +219,14 @@ export function parsePlan(img, texts = [], opts = {}) {
       const nc = c + dc, nr = r + dr;
       if (nc < 0 || nr < 0 || nc >= cols || nr >= rows) continue;
       const n = nr * cols + nc;
-      if (outside[n] || g[n] === C.W || g[n] === C.G || g[n] === C.D) continue;
+      if (outside[n] || g[n] === C.W || g[n] === C.G || g[n] === C.D || (seal && seal[n])) continue;
       outside[n] = 1; q.push(n);
     }
+  }
+  if (seal) {
+    // grow the outside back up to the walls it was kept away from
+    const grown = dilate(outside, cols, rows, sealR);
+    for (let k = 0; k < g.length; k++) outside[k] = grown[k] && !(g[k] === C.W || g[k] === C.G || g[k] === C.D) ? 1 : 0;
   }
   for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
     const k = r * cols + c;
@@ -159,11 +237,21 @@ export function parsePlan(img, texts = [], opts = {}) {
     for (let y = py0; y < py0 + cp && y < H; y++) for (let x = px0; x < px0 + cp && x < W; x++) { n++; sw += wet[y * W + x]; }
     g[k] = n && sw / n >= 0.4 ? C.w : C.f;
   }
+  // walls and windows with no floor beside them are bits of other drawings or loose marks (CAD path)
+  if (ink) for (const code of [C.W, C.G])
+    filterComponents(g, cols, rows, code, cells => cells.some(k => near(g, cols, rows, k, [C.f, C.w, C.D], 2)));
+  // windows that face no outside air: glazed screens become wall, bits of furniture floor (CAD path)
+  if (ink) filterComponents(g, cols, rows, C.G, cells => {
+    if (cells.some(k => near(outside, cols, rows, k, [1], 3))) return true;
+    const toWall = cells.some(k => touches(g, cols, rows, k, [C.W]));
+    for (const k of cells) g[k] = toWall ? C.W : C.f;
+    return true;
+  });
   // lone specks of "wall" (bold label text, symbols) that touch no other wall
   // (inside the house they become floor again)
   const specks = [];
   filterComponents(g, cols, rows, C.W, cells => {
-    const keep = cells.length >= 40 || cells.some(k => touches(g, cols, rows, k, [C.G, C.D]));
+    const keep = cells.length >= (ink ? 80 : 40) || cells.some(k => touches(g, cols, rows, k, [C.G, C.D]));
     if (!keep && cells.some(k => touches(g, cols, rows, k, [C.f, C.w]))) specks.push(...cells);
     return keep;
   });
@@ -241,6 +329,8 @@ export function parsePlan(img, texts = [], opts = {}) {
     origin: { x: -margin * CELL, z: -margin * CELL },   // grid top-left, metres
     cols, rows, grid: gridRows,
     rooms, stairs, warnings,
+    // where the grid sits on the input image (pixels): lets the caller keep a copy of the drawing
+    crop: { x: gx0, y: gy0, w: cols * cp, h: rows * cp },
   };
 }
 
@@ -283,6 +373,148 @@ function open(m, W, H, r) {
   }
   return out;
 }
+// Walls drawn as two parallel thin lines (CAD style). Scans across the image (rows,
+// columns and both 45° diagonals) for a pair of thin lines one wall-thickness apart and
+// fills between them; a fill only counts if it runs on along the wall for at least
+// minLen (text and symbols are shorter). Lines between the two faces mean a window.
+function wallsFromLines(ink, W, H, ppm) {
+  const fill = new Uint8Array(W * H), glaz = new Uint8Array(W * H);
+  // a 1px diagonal line can slip between the pixels of a diagonal scan: thicken ink by one
+  const ink2 = new Uint8Array(W * H);
+  for (let i = 0; i < W * H; i++) ink2[i] = ink[i] | (i % W ? ink[i - 1] : 0) | (i >= W ? ink[i - W] : 0);
+  const buf = new Int32Array(W + H);
+  const DIRS = [[[1, 0], [0, 1]], [[0, 1], [1, 0]], [[1, 1], [1, -1]], [[1, -1], [1, 1]]];
+  for (const [[dx, dy], [px, py]] of DIRS) {
+    const f = dx && dy ? Math.SQRT2 : 1;                       // pixel step length
+    const m = f > 1 ? ink2 : ink;
+    const t0 = Math.max(3, Math.round(0.08 * ppm / f)), t1 = Math.round(0.36 * ppm / f);
+    const lt = Math.max(2, Math.round(0.12 * ppm / f));      // thickest "thin" line (bold pens too)
+    const minLen = Math.round(0.35 * ppm / f);
+    const fA = new Uint8Array(W * H), gA = new Uint8Array(W * H);
+    // ink that is part of a long line running along the wall (glass, not hatching)
+    const along = new Uint8Array(W * H), alongMin = Math.round(0.3 * ppm / f);
+    forEachLine(W, H, px, py, buf, len => {
+      for (let u = 0; u < len; u++) {
+        if (!m[buf[u]]) continue;
+        let e = u; while (e < len && m[buf[e]]) e++;
+        if (e - u >= alongMin) for (let q = u; q < e; q++) along[buf[q]] = 1;
+        u = e;
+      }
+    });
+    const isLong = k => { for (let u = runs[2 * k]; u < runs[2 * k + 1]; u++) if (along[buf[u]]) return true; return false; };
+    const runs = [];
+    forEachLine(W, H, dx, dy, buf, len => {
+      runs.length = 0;
+      for (let u = 0; u < len; u++) {
+        if (!m[buf[u]]) continue;
+        let e = u; while (e < len && m[buf[e]]) e++;
+        runs.push(u, e); u = e;
+      }
+      const R = runs.length / 2;
+      const thin = k => runs[2 * k + 1] - runs[2 * k] <= lt;
+      const gap = k => runs[2 * k + 2] - runs[2 * k + 1];          // gap after run k
+      const ok = k => k >= 0 && k < R - 1 && gap(k) >= t0 && gap(k) <= t1;
+      for (let k = 0; k < R - 1; k++) {
+        if (!thin(k)) continue;
+        // the farthest thin line still one wall-thickness away = the other face
+        let best = -1;
+        for (let j = k + 1; j < R; j++) {
+          const inner = runs[2 * j] - runs[2 * k + 1];
+          if (inner > t1 || !thin(j)) break;
+          if (inner >= t0) best = j;
+        }
+        if (best < 0) continue;
+        let j = best;
+        // both faces of a wall are long lines running along it (text strokes are short)
+        if (!isLong(k) || !isLong(j)) continue;
+        if (j === k + 1) {
+          // evenly repeating gaps are stairs, hatching or tables, not a wall
+          const g = gap(k), same = q => ok(q) && Math.abs(gap(q) - g) <= g * 0.3;
+          if (same(k - 1) || same(k + 1)) continue;
+        }
+        // lines between the faces: a window (frame + glass), else just a wall
+        const a = runs[2 * k], b = runs[2 * j + 1];
+        // (glass lines run along the wall; hatching lines cross it)
+        let nLong = 0, nShort = 0;
+        for (let q = k + 1; q < j; q++) isLong(q) ? nLong++ : nShort++;
+        let win = nLong >= 1 && nShort <= 1 && (j - k >= 3 ||
+          Math.abs(((runs[2 * k + 2] + runs[2 * k + 3]) / 2 - a) / (b - a) - 0.5) < 0.18);
+        if (nShort >= 2) j = best;   // hatched wall: fill face to face
+        // an extra line near one face (skirting, dimension): use the inner pair
+        if (!win && nShort < 2 && j - k >= 2 && runs[2 * (k + 1)] - runs[2 * k + 1] >= t0) j = k + 1;
+        const dst = win ? gA : fA, end = win ? b : runs[2 * j + 1];
+        for (let u = a; u < end; u++) dst[buf[u]] = 1;
+        k = j - 1;
+      }
+    });
+    // keep only fills that run on along the wall
+    for (const [src, dst] of [[fA, fill], [gA, glaz]])
+      forEachLine(W, H, px, py, buf, len => {
+        for (let u = 0; u < len; u++) {
+          if (!src[buf[u]]) continue;
+          let e = u; while (e < len && src[buf[e]]) e++;
+          if (e - u >= minLen) for (let q = u; q < e; q++) dst[buf[q]] = 1;
+          u = e;
+        }
+      });
+  }
+  for (let i = 0; i < W * H; i++) if (glaz[i] && fill[i]) glaz[i] = 0;
+  return { fill, glaz };
+}
+// every straight line of pixels across the image in direction (dx, dy) with dx >= 0:
+// writes the pixel indices into buf and calls cb(length)
+function forEachLine(W, H, dx, dy, buf, cb) {
+  const starts = [];
+  if (dx === 0) for (let x = 0; x < W; x++) starts.push(x, 0);
+  else {
+    for (let y = 0; y < H; y++) starts.push(0, y);
+    if (dy > 0) for (let x = 1; x < W; x++) starts.push(x, 0);
+    if (dy < 0) for (let x = 1; x < W; x++) starts.push(x, H - 1);
+  }
+  for (let s = 0; s < starts.length; s += 2) {
+    let x = starts[s], y = starts[s + 1], n = 0;
+    while (x < W && y >= 0 && y < H) { buf[n++] = y * W + x; x += dx; y += dy; }
+    cb(n);
+  }
+}
+// clears blobs of m that don't touch `base` or are shorter than minSpan px (bounding-box diagonal)
+function keepJoined(m, base, W, H, minSpan) {
+  const seen = new Uint8Array(W * H);
+  for (let s0 = 0; s0 < W * H; s0++) {
+    if (!m[s0] || seen[s0]) continue;
+    const q = [s0]; seen[s0] = 1;
+    let x0 = W, y0 = H, x1 = 0, y1 = 0, joined = false;
+    for (let h = 0; h < q.length; h++) {
+      const k = q[h], x = k % W, y = (k / W) | 0;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+        const n = ny * W + nx;
+        if (base[n]) joined = true;
+        if (m[n] && !seen[n]) { seen[n] = 1; q.push(n); }
+      }
+    }
+    if (!joined || Math.hypot(x1 - x0, y1 - y0) < minSpan) for (const k of q) m[k] = 0;
+  }
+}
+// square dilation by r cells
+function dilate(m, W, H, r) {
+  const I = integral(m, W, H), out = new Uint8Array(W * H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const x0 = Math.max(0, x - r), y0 = Math.max(0, y - r), x1 = Math.min(W, x + r + 1), y1 = Math.min(H, y + r + 1);
+    if (boxSum(I, W, x0, y0, x1, y1) > 0) out[y * W + x] = 1;
+  }
+  return out;
+}
+// morphological closing: fills gaps narrower than 2r+1 px
+function close(m, W, H, r) {
+  const inv = new Uint8Array(W * H);
+  for (let i = 0; i < W * H; i++) inv[i] = m[i] ? 0 : 1;
+  const o = open(inv, W, H, r);
+  for (let i = 0; i < W * H; i++) o[i] = o[i] ? 0 : 1;
+  return o;
+}
 function ray(m, W, H, x, y, dx, dy, from = 0) {
   for (let s = from; ; s++) {
     const px = x + dx * s, py = y + dy * s;
@@ -321,6 +553,28 @@ function largestComponent(m, W, H) {
     if (ix <= 0 || iy <= 0 || (ix * iy) / area(c) < 0.5) continue;
     best.x0 = Math.min(best.x0, c.x0); best.y0 = Math.min(best.y0, c.y0);
     best.x1 = Math.max(best.x1, c.x1); best.y1 = Math.max(best.y1, c.y1);
+  }
+  return best;
+}
+// the group of wall blocks with the most wall, joining blocks up to `gap` blocks apart
+function mostWall(blk, W, H, gap) {
+  const lab = new Int32Array(W * H).fill(-1);
+  let best = null;
+  for (let s = 0; s < W * H; s++) {
+    if (!blk[s] || lab[s] >= 0) continue;
+    const q = [s]; lab[s] = s;
+    let x0 = W, y0 = H, x1 = 0, y1 = 0;
+    for (let h = 0; h < q.length; h++) {
+      const k = q[h], x = k % W, y = (k / W) | 0;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      for (let dy = -gap; dy <= gap; dy++) for (let dx = -gap; dx <= gap; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+        const n = ny * W + nx;
+        if (blk[n] && lab[n] < 0) { lab[n] = s; q.push(n); }
+      }
+    }
+    if (!best || q.length > best.size) best = { size: q.length, x0, y0, x1, y1 };
   }
   return best;
 }

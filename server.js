@@ -42,6 +42,9 @@ const q = sql => db.prepare(sql);
 // columns added after v1
 if (!q("SELECT 1 FROM pragma_table_info('projects') WHERE name = 'client_email'").get())
   db.exec('ALTER TABLE projects ADD COLUMN client_email TEXT');
+// a picture of the drawing, shown on the floors of the 3D model
+if (!q("SELECT 1 FROM pragma_table_info('floors') WHERE name = 'plan_file'").get())
+  db.exec('ALTER TABLE floors ADD COLUMN plan_file TEXT');
 
 // Settings live in .env (never committed): see .env.example
 if (fs.existsSync(path.join(ROOT, '.env'))) process.loadEnvFile(path.join(ROOT, '.env'));
@@ -166,7 +169,7 @@ app.patch('/api/projects/:id', auth, (req, res) => {
 });
 app.delete('/api/projects/:id', auth, (req, res) => {
   const p = ownProject(req, res); if (!p) return;
-  for (const f of q('SELECT file FROM floors WHERE project_id = ?').all(p.id)) fs.rmSync(path.join(UPLOADS, f.file), { force: true });
+  for (const f of q('SELECT file, plan_file FROM floors WHERE project_id = ?').all(p.id)) removeFloorFiles(f);
   q('DELETE FROM projects WHERE id = ?').run(p.id);
   res.json({ ok: true });
 });
@@ -217,16 +220,19 @@ app.post('/api/projects/:id/email', auth, async (req, res) => {
 });
 
 // --- floors
-app.post('/api/projects/:id/floors', auth, upload.single('file'), (req, res) => {
+// file: the plan as uploaded; plan (optional): the browser's JPEG copy of the drawing for the 3D floors
+app.post('/api/projects/:id/floors', auth, upload.fields([{ name: 'file', maxCount: 1 }, { name: 'plan', maxCount: 1 }]), (req, res) => {
+  const file = req.files?.file?.[0], plan = req.files?.plan?.[0];
+  const drop = () => { for (const f of [file, plan]) if (f) fs.rmSync(f.path, { force: true }); };
   const p = ownProject(req, res);
-  if (!p) { if (req.file) fs.rmSync(req.file.path, { force: true }); return; }
-  if (!req.file) return res.status(400).json({ error: 'Upload a PDF, PNG or JPG.' });
+  if (!p) return drop();
+  if (!file) { drop(); return res.status(400).json({ error: 'Upload a PDF, PNG or JPG.' }); }
   let model = null;
   try { model = req.body.model ? JSON.stringify(JSON.parse(req.body.model)) : null; }
-  catch { return res.status(400).json({ error: 'Bad model data.' }); }
+  catch { drop(); return res.status(400).json({ error: 'Bad model data.' }); }
   const level = Number.isFinite(Number(req.body.level)) ? Number(req.body.level) : 0;
-  q('INSERT INTO floors (project_id, level, name, file, original_name, model_json) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(p.id, level, (req.body.name || req.file.originalname).trim(), req.file.filename, req.file.originalname, model);
+  q('INSERT INTO floors (project_id, level, name, file, original_name, model_json, plan_file) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(p.id, level, (req.body.name || file.originalname).trim(), file.filename, file.originalname, model, plan?.filename || null);
   // a new upload after feedback means a new revision for the client to review
   if (p.status === 'approved' || p.status === 'changes')
     q("UPDATE projects SET status = 'awaiting' WHERE id = ?").run(p.id);
@@ -236,13 +242,17 @@ app.delete('/api/projects/:id/floors/:fid', auth, (req, res) => {
   const p = ownProject(req, res); if (!p) return;
   const f = q('SELECT * FROM floors WHERE id = ? AND project_id = ?').get(Number(req.params.fid), p.id);
   if (!f) return res.status(404).json({ error: 'Floor not found.' });
-  fs.rmSync(path.join(UPLOADS, f.file), { force: true });
+  removeFloorFiles(f);
   q('DELETE FROM floors WHERE id = ?').run(f.id);
   res.json({ ok: true });
 });
 app.get('/api/projects/:id/floors/:fid/file', auth, (req, res) => {
   const p = ownProject(req, res); if (!p) return;
   sendFloorFile(res, p.id, req.params.fid);
+});
+app.get('/api/projects/:id/floors/:fid/plan', auth, (req, res) => {
+  const p = ownProject(req, res); if (!p) return;
+  sendFloorPlan(res, p.id, req.params.fid);
 });
 
 // --- messages (architect replies)
@@ -269,6 +279,10 @@ app.get('/api/share/:token/floors/:fid/file', (req, res) => {
   const p = sharedProject(req, res); if (!p) return;
   sendFloorFile(res, p.id, req.params.fid);
 });
+app.get('/api/share/:token/floors/:fid/plan', (req, res) => {
+  const p = sharedProject(req, res); if (!p) return;
+  sendFloorPlan(res, p.id, req.params.fid);
+});
 app.post('/api/share/:token/feedback', (req, res) => {
   const p = sharedProject(req, res); if (!p) return;
   const { decision, comment, name } = req.body || {};
@@ -286,8 +300,9 @@ app.get('/review/:token', (req, res) => res.sendFile(path.join(ROOT, 'public', '
 // ------------------------------------------------------------------ shared
 function projectPayload(p, forOwner) {
   const architect = q('SELECT name, firm FROM users WHERE id = ?').get(p.user_id);
-  const floors = q('SELECT id, level, name, original_name, model_json FROM floors WHERE project_id = ? ORDER BY level, id').all(p.id)
-    .map(f => ({ id: f.id, level: f.level, name: f.name, original_name: f.original_name, model: f.model_json ? JSON.parse(f.model_json) : null }));
+  const floors = q('SELECT id, level, name, original_name, model_json, plan_file FROM floors WHERE project_id = ? ORDER BY level, id').all(p.id)
+    .map(f => ({ id: f.id, level: f.level, name: f.name, original_name: f.original_name,
+      model: f.model_json ? JSON.parse(f.model_json) : null, has_plan: !!f.plan_file }));
   const messages = q('SELECT id, author_type, author_name, kind, body, created FROM messages WHERE project_id = ? ORDER BY id').all(p.id);
   return {
     id: forOwner ? p.id : undefined,
@@ -304,6 +319,15 @@ function sendFloorFile(res, projectId, fid) {
   if (!f) return res.status(404).end();
   res.setHeader('Content-Disposition', `inline; filename="${(f.original_name || f.file).replace(/[^\w.\- ]/g, '_')}"`);
   res.sendFile(path.join(UPLOADS, f.file));
+}
+function sendFloorPlan(res, projectId, fid) {
+  const f = q('SELECT plan_file FROM floors WHERE id = ? AND project_id = ?').get(Number(fid), projectId);
+  if (!f?.plan_file) return res.status(404).end();
+  res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');   // never changes for a floor
+  res.sendFile(path.join(UPLOADS, f.plan_file));
+}
+function removeFloorFiles(f) {
+  for (const name of [f.file, f.plan_file]) if (name) fs.rmSync(path.join(UPLOADS, name), { force: true });
 }
 
 app.listen(PORT, () => {
