@@ -3,6 +3,7 @@
 // Clients open the link (no login), view the 3D model, and approve or request changes.
 import express from 'express';
 import multer from 'multer';
+import nodemailer from 'nodemailer';
 import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -42,8 +43,18 @@ const q = sql => db.prepare(sql);
 if (!q("SELECT 1 FROM pragma_table_info('projects') WHERE name = 'client_email'").get())
   db.exec('ALTER TABLE projects ADD COLUMN client_email TEXT');
 
+// Settings live in .env (never committed): see .env.example
+if (fs.existsSync(path.join(ROOT, '.env'))) process.loadEnvFile(path.join(ROOT, '.env'));
+
 // Address clients use to reach this server (e.g. a tunnel or hosting URL). Falls back to the browser's own address.
 const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/+$/, '');
+
+// Email: sent through a Gmail account with an app password
+const GMAIL_USER = (process.env.GMAIL_USER || '').trim();
+const GMAIL_PASS = (process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
+const mailer = GMAIL_USER && GMAIL_PASS
+  ? nodemailer.createTransport({ service: 'gmail', auth: { user: GMAIL_USER, pass: GMAIL_PASS } })
+  : null;
 
 // ------------------------------------------------------------------ auth helpers
 const hashPw = pw => {
@@ -165,6 +176,46 @@ app.post('/api/projects/:id/share', auth, (req, res) => {
   res.json({ ok: true });
 });
 
+// --- email the review link to the client
+app.post('/api/projects/:id/email', auth, async (req, res) => {
+  const p = ownProject(req, res); if (!p) return;
+  if (!mailer) return res.status(503).json({ error: 'Email is not set up yet.' });
+  const to = String(req.body?.to || p.client_email || '').trim();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) return res.status(400).json({ error: "Enter your client's email first." });
+  const base = PUBLIC_URL || `${req.protocol}://${req.get('host')}`;
+  const link = `${base}/review/${p.share_token}`;
+  const me = req.user;
+  const first = p.client_name ? p.client_name.split(' ')[0] : '';
+  const text = [
+    first ? `Hi ${first},` : 'Hi,', '',
+    `Your 3D home design for ${p.name} is ready to view. Open the link below to walk around each floor:`, '',
+    link, '',
+    'When you have had a look, click "Yes, approve" or "I want changes" and tell me what you would like changed.', '',
+    'Kind regards,', me.name, me.firm || '',
+  ].join('\n').trim();
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const html = `<div style="font-family:Arial,sans-serif;font-size:15px;color:#222;line-height:1.5">
+    <p>${first ? `Hi ${esc(first)},` : 'Hi,'}</p>
+    <p>Your 3D home design for <b>${esc(p.name)}</b> is ready to view.</p>
+    <p><a href="${esc(link)}" style="display:inline-block;background:#1f4e8c;color:#fff;padding:12px 22px;border-radius:8px;text-decoration:none;font-weight:bold">View your 3D design</a></p>
+    <p>When you have had a look, click <b>Yes, approve</b> or <b>I want changes</b> and tell me what you would like changed.</p>
+    <p>Kind regards,<br>${esc(me.name)}${me.firm ? `<br>${esc(me.firm)}` : ''}</p>
+    <p style="color:#888;font-size:12px">If the button does not work, copy this link: ${esc(link)}</p></div>`;
+  try {
+    await mailer.sendMail({
+      from: { name: me.firm ? `${me.name} (${me.firm})` : me.name, address: GMAIL_USER },
+      replyTo: me.email, to, subject: `Your 3D design is ready: ${p.name}`, text, html,
+    });
+  } catch (e) {
+    console.error('Email failed:', e.message);
+    const bad = /Invalid login|Username and Password|EAUTH/i.test(e.message + e.code);
+    return res.status(502).json({ error: bad ? 'Gmail refused the login. Check the app password in .env.' : 'The email could not be sent. Try again.' });
+  }
+  q('UPDATE projects SET client_email = ? WHERE id = ?').run(to, p.id);
+  if (p.status === 'draft') q("UPDATE projects SET status = 'awaiting' WHERE id = ?").run(p.id);
+  res.json({ ok: true, to });
+});
+
 // --- floors
 app.post('/api/projects/:id/floors', auth, upload.single('file'), (req, res) => {
   const p = ownProject(req, res);
@@ -244,6 +295,7 @@ function projectPayload(p, forOwner) {
     share_token: forOwner ? p.share_token : undefined,
     client_email: forOwner ? p.client_email : undefined,
     public_url: forOwner ? PUBLIC_URL || null : undefined,
+    can_email: forOwner ? !!mailer : undefined,
     architect, floors, messages,
   };
 }
@@ -257,4 +309,5 @@ function sendFloorFile(res, projectId, fid) {
 app.listen(PORT, () => {
   console.log(`Blueline running at http://localhost:${PORT}`);
   if (PUBLIC_URL) console.log(`Client links will use ${PUBLIC_URL}`);
+  console.log(mailer ? `Emails will be sent from ${GMAIL_USER}` : 'Email not set up (see .env.example): the email button opens your own email app instead.');
 });

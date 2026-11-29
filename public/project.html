@@ -218,6 +218,17 @@ $('email').onclick = async () => {
   if (!to) { $('cemail').focus(); $('copied').textContent = "Enter your client's email first."; return; }
   try { await api(`/api/projects/${id}`, { method: 'PATCH', json: { client_email: to } }); }
   catch (err) { $('copied').textContent = err.message; return; }
+  if (project.can_email) {   // Blueline sends it itself
+    const btn = $('email'); btn.disabled = true; btn.textContent = 'Sending…';
+    try {
+      await api(`/api/projects/${id}/email`, { json: { to } });
+      btn.textContent = '✓ Email sent';
+      $('copied').textContent = `Sent to ${to}. Your client can open it without logging in.`;
+    } catch (err) { btn.textContent = '✉ Email link to client'; $('copied').textContent = err.message; }
+    btn.disabled = false;
+    setTimeout(() => { btn.textContent = '✉ Email link to client'; }, 4000);
+    return load(false);
+  }
   const hi = project.client_name ? `Hi ${project.client_name.split(' ')[0]},` : 'Hi,';
   const subject = `Your 3D design is ready: ${project.name}`;
   const body = [
