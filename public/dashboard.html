@@ -24,6 +24,7 @@
     <div class="row">
       <div><label for="pname">Project name</label><input id="pname" placeholder="e.g. Smith Family Home" required></div>
       <div><label for="cname">Client name</label><input id="cname" placeholder="e.g. John Smith"></div>
+      <div><label for="cemail">Client email</label><input id="cemail" type="email" placeholder="john@example.com"></div>
     </div>
     <div class="error" id="err"></div>
     <button class="btn primary">Create project</button>
@@ -55,7 +56,7 @@ $('newForm').onsubmit = async e => {
   e.preventDefault();
   $('err').textContent = '';
   try {
-    const { id } = await api('/api/projects', { json: { name: $('pname').value, client_name: $('cname').value } });
+    const { id } = await api('/api/projects', { json: { name: $('pname').value, client_name: $('cname').value, client_email: $('cemail').value } });
     location.href = `/project?id=${id}`;
   } catch (err) { $('err').textContent = err.message; }
 };

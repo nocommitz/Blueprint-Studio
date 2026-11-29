@@ -38,6 +38,12 @@ db.exec(`
     created TEXT DEFAULT CURRENT_TIMESTAMP);
 `);
 const q = sql => db.prepare(sql);
+// columns added after v1
+if (!q("SELECT 1 FROM pragma_table_info('projects') WHERE name = 'client_email'").get())
+  db.exec('ALTER TABLE projects ADD COLUMN client_email TEXT');
+
+// Address clients use to reach this server (e.g. a tunnel or hosting URL). Falls back to the browser's own address.
+const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/+$/, '');
 
 // ------------------------------------------------------------------ auth helpers
 const hashPw = pw => {
@@ -126,15 +132,26 @@ app.get('/api/projects', auth, (req, res) => {
     FROM projects p WHERE p.user_id = ? ORDER BY p.id DESC`).all(req.user.id));
 });
 app.post('/api/projects', auth, (req, res) => {
-  const { name, client_name } = req.body || {};
+  const { name, client_name, client_email } = req.body || {};
   if (!name?.trim()) return res.status(400).json({ error: 'Give the project a name.' });
-  const r = q('INSERT INTO projects (user_id, name, client_name, share_token) VALUES (?, ?, ?, ?)')
-    .run(req.user.id, name.trim(), client_name?.trim() || null, token());
+  const r = q('INSERT INTO projects (user_id, name, client_name, client_email, share_token) VALUES (?, ?, ?, ?, ?)')
+    .run(req.user.id, name.trim(), client_name?.trim() || null, client_email?.trim() || null, token());
   res.json({ id: Number(r.lastInsertRowid) });
 });
 app.get('/api/projects/:id', auth, (req, res) => {
   const p = ownProject(req, res); if (!p) return;
   res.json(projectPayload(p, true));
+});
+app.patch('/api/projects/:id', auth, (req, res) => {
+  const p = ownProject(req, res); if (!p) return;
+  const { client_email, client_name } = req.body || {};
+  if (client_email !== undefined) {
+    const e = String(client_email).trim();
+    if (e && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e)) return res.status(400).json({ error: 'That email address does not look right.' });
+    q('UPDATE projects SET client_email = ? WHERE id = ?').run(e || null, p.id);
+  }
+  if (client_name !== undefined) q('UPDATE projects SET client_name = ? WHERE id = ?').run(String(client_name).trim() || null, p.id);
+  res.json({ ok: true });
 });
 app.delete('/api/projects/:id', auth, (req, res) => {
   const p = ownProject(req, res); if (!p) return;
@@ -225,6 +242,8 @@ function projectPayload(p, forOwner) {
     id: forOwner ? p.id : undefined,
     name: p.name, client_name: p.client_name, status: p.status, created: p.created,
     share_token: forOwner ? p.share_token : undefined,
+    client_email: forOwner ? p.client_email : undefined,
+    public_url: forOwner ? PUBLIC_URL || null : undefined,
     architect, floors, messages,
   };
 }
@@ -235,4 +254,7 @@ function sendFloorFile(res, projectId, fid) {
   res.sendFile(path.join(UPLOADS, f.file));
 }
 
-app.listen(PORT, () => console.log(`Blueline running at http://localhost:${PORT}`));
+app.listen(PORT, () => {
+  console.log(`Blueline running at http://localhost:${PORT}`);
+  if (PUBLIC_URL) console.log(`Client links will use ${PUBLIC_URL}`);
+});

@@ -64,8 +64,14 @@
     <!-- STEP 2 -->
     <div class="step">
       <div class="step-head"><span class="num" id="n2">2</span><h2>Send to client</h2></div>
-      <button class="btn primary big" id="copy">Copy client link</button>
-      <p class="muted small" id="copied">Paste it in an email or WhatsApp. Your client can view it without logging in.</p>
+      <div id="localWarn" class="status-line warn small" hidden>
+        This link only works on this computer right now. To send it to a client, Blueline needs to be online.
+      </div>
+      <label for="cemail" style="margin:0">Client's email</label>
+      <input id="cemail" type="email" placeholder="client@example.com" autocomplete="off">
+      <button class="btn primary big" id="email">✉ Email link to client</button>
+      <button class="btn" id="copy">Copy link instead</button>
+      <p class="muted small" id="copied">Your client can open it without logging in.</p>
     </div>
 
     <!-- STEP 3 -->
@@ -112,6 +118,8 @@ async function load(rebuild = true) {
   document.title = `Blueline – ${project.name}`;
   $('pname').textContent = project.name;
   $('client').textContent = project.client_name ? `For ${project.client_name}` : '';
+  if (document.activeElement !== $('cemail')) $('cemail').value = project.client_email || '';
+  $('localWarn').hidden = !isLocal();
 
   // step 1
   $('floors').replaceChildren(...project.floors.map(f =>
@@ -193,13 +201,36 @@ $('upForm').onsubmit = async e => {
 };
 
 // --- share
+const shareUrl = () => `${project.public_url || location.origin}/review/${project.share_token}`;
+const isLocal = () => /^https?:\/\/(localhost|127\.|\[::1\])/.test(shareUrl());
+
 $('copy').onclick = async () => {
-  const url = `${location.origin}/review/${project.share_token}`;
-  try { await navigator.clipboard.writeText(url); } catch { prompt('Copy this link:', url); }
+  try { await navigator.clipboard.writeText(shareUrl()); } catch { prompt('Copy this link:', shareUrl()); }
   await api(`/api/projects/${id}/share`, { json: {} });
   $('copy').textContent = '✓ Link copied';
   $('copied').textContent = `Now paste it in an email or WhatsApp to ${project.client_name || 'your client'}.`;
-  setTimeout(() => { $('copy').textContent = 'Copy client link'; }, 3000);
+  setTimeout(() => { $('copy').textContent = 'Copy link instead'; }, 3000);
+  load(false);
+};
+
+$('email').onclick = async () => {
+  const to = $('cemail').value.trim();
+  if (!to) { $('cemail').focus(); $('copied').textContent = "Enter your client's email first."; return; }
+  try { await api(`/api/projects/${id}`, { method: 'PATCH', json: { client_email: to } }); }
+  catch (err) { $('copied').textContent = err.message; return; }
+  const hi = project.client_name ? `Hi ${project.client_name.split(' ')[0]},` : 'Hi,';
+  const subject = `Your 3D design is ready: ${project.name}`;
+  const body = [
+    hi, '',
+    `Your 3D home design for ${project.name} is ready to view. Open the link below to walk around each floor:`, '',
+    shareUrl(), '',
+    'When you have had a look, click "Yes, approve" or "I want changes" and tell me what you would like changed.', '',
+    'Kind regards,', me.name, me.firm || '',
+  ].join('\n').trim();
+  await api(`/api/projects/${id}/share`, { json: {} });
+  $('copied').textContent = 'Your email app should open with the message ready. Just press send.';
+  const a = el('a', { href: `mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}` });
+  a.click();
   load(false);
 };
 
