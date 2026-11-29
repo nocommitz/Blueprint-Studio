@@ -36,10 +36,67 @@ async function fromPdf(file) {
 
 async function fromImage(file) {
   const bmp = await createImageBitmap(file);
+  // small images have walls only a few pixels thick: enlarge them to about the PDF render size
+  const k = Math.max(1, Math.min(4, TARGET_PX / bmp.width));
   const canvas = document.createElement('canvas');
-  canvas.width = bmp.width; canvas.height = bmp.height;
+  canvas.width = Math.round(bmp.width * k); canvas.height = Math.round(bmp.height * k);
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(bmp, 0, 0);
-  return { canvas, texts: [] };
+  ctx.imageSmoothingEnabled = false;   // keep wall edges crisp
+  ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+  let texts = [];
+  try {
+    // a smooth enlargement reads better than the crisp one used for walls
+    const tc = document.createElement('canvas');
+    tc.width = canvas.width; tc.height = canvas.height;
+    const t = tc.getContext('2d');
+    t.fillStyle = '#fff'; t.fillRect(0, 0, tc.width, tc.height);
+    t.imageSmoothingQuality = 'high';
+    t.drawImage(bmp, 0, 0, tc.width, tc.height);
+    texts = await ocr(tc);
+  } catch (e) { console.warn('Text reading failed', e); }
+  return { canvas, texts };
+}
+
+// Images carry no text layer: read room names and sizes with OCR (Tesseract, loaded on first use).
+let workerP = null;
+async function ocr(canvas) {
+  if (!workerP) workerP = import('https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.esm.min.js')
+    .then(async m => {
+      const w = await (m.default || m).createWorker('eng');
+      await w.setParameters({ tessedit_pageseg_mode: '11' });   // sparse text: labels scattered over a drawing
+      return w;
+    });
+  const worker = await workerP;
+  const { data } = await worker.recognize(canvas);
+  const out = [];
+  for (const line of data.lines || []) {
+    // split a line where words are far apart (labels of neighbouring rooms on one row)
+    let group = [];
+    const flush = () => {
+      if (!group.length) return;
+      const str = group.map(w => w.text).join(' ').trim();
+      const x0 = Math.min(...group.map(w => w.bbox.x0)), x1 = Math.max(...group.map(w => w.bbox.x1));
+      const y0 = Math.min(...group.map(w => w.bbox.y0)), y1 = Math.max(...group.map(w => w.bbox.y1));
+      const good = group.reduce((s, w) => s + w.confidence, 0) / group.length > 55;
+      if (str && good && /[a-z0-9]/i.test(str)) out.push({ str: fixDims(str), x: (x0 + x1) / 2, y: (y0 + y1) / 2, w: x1 - x0, h: y1 - y0 });
+      group = [];
+    };
+    for (const w of line.words) {
+      const prev = group[group.length - 1];
+      const h = w.bbox.y1 - w.bbox.y0;
+      if (prev && w.bbox.x0 - prev.bbox.x1 > 2.5 * h) flush();
+      group.push(w);
+    }
+    flush();
+  }
+  return out;
+}
+
+// OCR misreads room sizes: "50x40m" → "5.0 x 4.0 m", "1.5 = 3.0" → "1.5 x 3.0 m"
+function fixDims(str) {
+  const m = /^(\d{1,2}(?:[.,]\d{1,2})?)\s*[x×X*=%]\s*(\d{1,2}(?:[.,]\d{1,2})?)\s*m?$/.exec(str);
+  if (!m) return str;
+  const num = s => (/^\d\d$/.test(s) ? `${s[0]}.${s[1]}` : s.replace(',', '.'));
+  return `${num(m[1])} x ${num(m[2])} m`;
 }

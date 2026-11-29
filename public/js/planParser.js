@@ -49,15 +49,20 @@ export function parsePlan(img, texts = [], opts = {}) {
   // ---- 3. scale (pixels per metre) from room size labels -------------------
   let ppm = null;
   const ratios = [];
+  const solid = new Uint8Array(N);   // walls and windows both bound a room
+  for (let i = 0; i < N; i++) solid[i] = thick[i] | blue[i];
   for (const t of texts) {
     const m = DIMS_RE.exec(t.str);
     if (!m || !inside(t, bb)) continue;
     const a = parseFloat(m[1].replace(',', '.')), b = parseFloat(m[2].replace(',', '.'));
     const cx = Math.round(t.x), cy = Math.round(t.y);
-    const L = ray(thick, W, H, cx, cy, -1, 0), R = ray(thick, W, H, cx, cy, 1, 0);
-    const U = ray(thick, W, H, cx, cy, 0, -1), D = ray(thick, W, H, cx, cy, 0, 1);
-    if (L != null && R != null) ratios.push((R - L) / a);
-    if (U != null && D != null) ratios.push((D - U) / b);
+    // start each ray at the edge of the label so its own letters don't count as walls
+    const sx = Math.round((t.w || 0) / 2) + 2, sy = Math.round((t.h || 0) / 2) + 2;
+    const L = ray(solid, W, H, cx, cy, -1, 0, sx), R = ray(solid, W, H, cx, cy, 1, 0, sx);
+    const U = ray(solid, W, H, cx, cy, 0, -1, sy), D = ray(solid, W, H, cx, cy, 0, 1, sy);
+    // (a ray that starts on bold text stops at once: ignore those)
+    if (L != null && R != null && R - L > 20) ratios.push((R - L) / a);
+    if (U != null && D != null && D - U > 20) ratios.push((D - U) / b);
   }
   if (ratios.length >= 2) ppm = consensus(ratios);
   if (opts.widthM) ppm = (bb.x1 - bb.x0) / opts.widthM;
@@ -154,6 +159,23 @@ export function parsePlan(img, texts = [], opts = {}) {
     for (let y = py0; y < py0 + cp && y < H; y++) for (let x = px0; x < px0 + cp && x < W; x++) { n++; sw += wet[y * W + x]; }
     g[k] = n && sw / n >= 0.4 ? C.w : C.f;
   }
+  // lone specks of "wall" (bold label text, symbols) that touch no other wall
+  // (inside the house they become floor again)
+  const specks = [];
+  filterComponents(g, cols, rows, C.W, cells => {
+    const keep = cells.length >= 40 || cells.some(k => touches(g, cols, rows, k, [C.G, C.D]));
+    if (!keep && cells.some(k => touches(g, cols, rows, k, [C.f, C.w]))) specks.push(...cells);
+    return keep;
+  });
+  for (const k of specks) g[k] = C.f;
+  // text inside wet rooms leaves dry specks: fill them in
+  for (let pass = 0; pass < 3; pass++) for (let r = 1; r < rows - 1; r++) for (let c = 1; c < cols - 1; c++) {
+    const k = r * cols + c;
+    if (g[k] !== C.f) continue;
+    let n = 0;
+    for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) if (g[k + dr * cols + dc] === C.w) n++;
+    if (n >= 4) g[k] = C.w;
+  }
   // door gaps that ended up outside (e.g. dashed patio edges) are not doors
   filterComponents(g, cols, rows, C.D, cells => cells.some(k => touches(g, cols, rows, k, [C.f, C.w])));
 
@@ -190,7 +212,7 @@ export function parsePlan(img, texts = [], opts = {}) {
   const rooms = [], stairs = [];
   const inner = texts.filter(t => inside(t, bb) && t.str.trim());
   for (const t of inner) {
-    if (DIMS_RE.test(t.str)) continue;
+    if (DIMS_RE.test(t.str) || /^[\d.,\s]+(m|mm)?\b/.test(t.str)) continue;   // sizes, not names
     if (/stair/i.test(t.str)) {
       const s = findStairs(dark, thick, W, H, t, ppm);
       if (s) {
@@ -261,8 +283,8 @@ function open(m, W, H, r) {
   }
   return out;
 }
-function ray(m, W, H, x, y, dx, dy) {
-  for (let s = 0; ; s++) {
+function ray(m, W, H, x, y, dx, dy, from = 0) {
+  for (let s = from; ; s++) {
     const px = x + dx * s, py = y + dy * s;
     if (px < 0 || py < 0 || px >= W || py >= H) return null;
     if (m[py * W + px]) return dx ? px : py;
