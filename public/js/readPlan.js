@@ -1,6 +1,7 @@
 // Reads an uploaded plan file (PDF, PNG, JPG) in the browser and runs the plan parser on it.
 import * as pdfjs from 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs';
 import { parsePlan } from './planParser.js';
+import { pageLines, findWalls, rasterize } from './vectorWalls.js';
 
 pdfjs.GlobalWorkerOptions.workerSrc = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs';
 
@@ -8,17 +9,35 @@ const TARGET_PX = 3200; // render width; enough detail for thin walls
 
 // Returns { model, plan }: plan is a JPEG copy of the drawing under the model, for the 3D floors.
 export async function readPlan(file, opts = {}) {
-  const { canvas, texts, pxPerMm } = /\.pdf$/i.test(file.name) ? await fromPdf(file) : await fromImage(file);
+  const { canvas, texts, pxPerMm, lines } = /\.pdf$/i.test(file.name) ? await fromPdf(file) : await fromImage(file);
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
   await new Promise(r => setTimeout(r, 0)); // let the UI paint "Reading…"
   // a PDF knows its paper size, so with the drawing scale (1:100 unless told) we know metres
   const drawingScale = opts.drawingScale || 100;
   const paperPpm = pxPerMm ? pxPerMm * 1000 / drawingScale : undefined;
-  const model = parsePlan({ width: img.width, height: img.height, data: img.data, channels: 4 }, texts, { ...opts, drawingScale, paperPpm });
+  const vector = lines && paperPpm ? vectorWalls(lines, paperPpm, img.width, img.height) : null;
+  const model = parsePlan({ width: img.width, height: img.height, data: img.data, channels: 4 }, texts,
+    { ...opts, drawingScale, paperPpm, vector });
   const plan = await planImage(canvas, model.crop).catch(() => null);
   delete model.crop;
   return { model, plan };
+}
+
+// CAD PDFs: walls and windows straight from the drawing's own lines, as masks over the
+// rendered page. Null when the lines don't make up a plan's worth of wall (a scan, or walls
+// drawn as solid fills, which the picture reader handles).
+function vectorWalls(lines, ppm, W, H) {
+  try {
+    const { walls, glass } = findWalls(lines, ppm);
+    const area = walls.reduce((a, q) => a + Math.abs(
+      (q[1][0] - q[0][0]) * (q[3][1] - q[0][1]) - (q[1][1] - q[0][1]) * (q[3][0] - q[0][0])), 0) / (ppm * ppm);
+    if (area < 2) return null;     // under 2 m² of wall: not a CAD plan
+    return { walls: rasterize(walls, W, H), glass: rasterize(glass, W, H) };
+  } catch (e) {
+    console.warn('Reading the PDF lines failed', e);
+    return null;
+  }
 }
 
 // The part of the drawing the model covers, at most 3072 px across.
@@ -53,7 +72,10 @@ async function fromPdf(file) {
     const fh = Math.hypot(tx[2], tx[3]);
     return { str: t.str, x: tx[4] + (t.width * scale) / 2, y: tx[5] - fh * 0.35 };
   });
-  return { canvas, texts, pxPerMm: scale * 72 / 25.4 };
+  let lines = null;
+  try { ({ lines } = pageLines(await page.getOperatorList(), pdfjs.OPS, vp.transform)); }
+  catch (e) { console.warn('Could not read the PDF lines', e); }
+  return { canvas, texts, lines, pxPerMm: scale * 72 / 25.4 };
 }
 
 async function fromImage(file) {

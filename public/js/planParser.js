@@ -3,7 +3,8 @@
 // the 3D viewer can build from. Runs in the browser and in Node (pure JS, no deps).
 //
 // Grid codes:  W wall · G window · D door gap (gets a lintel) · f floor · w wet floor
-//              o outdoor (patio/balcony) · . nothing
+//              o outdoor (patio/balcony) · L counter or low wall (stands on its own in a room)
+//              . nothing
 
 export const CELL = 0.05; // metres per grid cell
 
@@ -35,23 +36,30 @@ export function parsePlan(img, texts = [], opts = {}) {
   // thick ink = walls (text, hatching and stair treads are thin and drop out)
   // opts.paperPpm: pixels per metre from the PDF page size and drawing scale (e.g. 1:100)
   // (plans labelled with room sizes keep the original reading)
+  // opts.vector: walls and windows already read from the PDF's own lines (vectorWalls.js)
   const labelled = texts.filter(t => DIMS_RE.test(t.str)).length >= 2;
-  const pre = (!labelled && opts.paperPpm) || null;
+  const vec = opts.paperPpm && opts.vector ? opts.vector : null;
+  const pre = ((!labelled || vec) && opts.paperPpm) || null;
   let thick, ink = null;
   if (pre) {
-    // CAD plans draw walls as two thin lines: fill the space between them
     const solidInk = open(dark, W, H, Math.max(1, Math.min(3, Math.round(0.03 * pre))));
     // CAD hairlines render faint: any grey ink counts as a line here
     ink = new Uint8Array(N);
     for (let i = 0; i < N; i++) ink[i] = Math.max(d[i * ch], d[i * ch + 1], d[i * ch + 2]) < 238 ? 1 : 0;
-    const lw = wallsFromLines(ink, W, H, pre);
-    // hatched walls (any angle): close the hatching up into solid ink
-    const r = Math.max(1, Math.round(0.04 * pre));
-    // (closing also turns words into blobs: keep only long blobs joined to a wall found above)
-    const hatch = open(close(ink, W, H, r), W, H, r + 1);
-    keepJoined(hatch, lw.fill, W, H, 0.8 * pre);
-    for (let i = 0; i < N; i++) { if (lw.glaz[i]) blue[i] = 1; lw.fill[i] |= solidInk[i] | hatch[i]; }
-    thick = lw.fill;
+    if (vec) {
+      thick = new Uint8Array(N);
+      for (let i = 0; i < N; i++) { thick[i] = vec.walls[i] | solidInk[i]; if (vec.glass[i] && !thick[i]) blue[i] = 1; }
+    } else {
+      // CAD plans draw walls as two thin lines: fill the space between them
+      const lw = wallsFromLines(ink, W, H, pre);
+      // hatched walls (any angle): close the hatching up into solid ink
+      const r = Math.max(1, Math.round(0.04 * pre));
+      // (closing also turns words into blobs: keep only long blobs joined to a wall found above)
+      const hatch = open(close(ink, W, H, r), W, H, r + 1);
+      keepJoined(hatch, lw.fill, W, H, 0.8 * pre);
+      for (let i = 0; i < N; i++) { if (lw.glaz[i]) blue[i] = 1; lw.fill[i] |= solidInk[i] | hatch[i]; }
+      thick = lw.fill;
+    }
   } else thick = open(dark, W, H, 3);
 
   // ---- 2. find the building: largest blob of wall + window ink -------------
@@ -97,7 +105,7 @@ export function parsePlan(img, texts = [], opts = {}) {
   const cols = Math.ceil((bb.x1 - bb.x0) / cp + 2 * margin);
   const rows = Math.ceil((bb.y1 - bb.y0) / cp + 2 * margin);
   const g = new Uint8Array(cols * rows);          // char codes
-  const C = { '.': 46, W: 87, G: 71, D: 68, f: 102, w: 119, o: 111 };
+  const C = { '.': 46, W: 87, G: 71, D: 68, f: 102, w: 119, o: 111, L: 76 };
   g.fill(C['.']);
 
   const inBB = (c, r) => {
@@ -142,11 +150,28 @@ export function parsePlan(img, texts = [], opts = {}) {
     }
   }
 
+  // Walls read from a PDF's lines: which side of the building each cell is on, roughly, before
+  // doors are known. Only the main run of walls counts (a title or a symbol drawn near the
+  // building must not close off a pocket of "inside"), and gaps up to 2 m count as closed.
+  let preOut = null;
+  if (vec) {
+    // small loose boxes (stools, bollards, symbols) would pass for the jambs of a door
+    filterComponents(g, cols, rows, C.W, cells => cells.length * CELL * CELL >= 0.15 || cells.some(k => touches(g, cols, rows, k, [C.G])));
+    // (the building may be in a few big pieces: every piece with a few square metres of wall)
+    const main = new Uint8Array(cols * rows), pieces = [];
+    filterComponents(g.map(v => (v === C.W || v === C.G ? 1 : 0)), cols, rows, 1, cells => { pieces.push(cells); return true; });
+    const big = Math.max(...pieces.map(p => p.length), 0);
+    for (const p of pieces) if (p.length >= Math.max(2 / (CELL * CELL), 0.05 * big)) for (const k of p) main[k] = 1;
+    preOut = floodOut(main, cols, rows, Math.round(1.0 / CELL));
+  }
+
   // ---- 5. door gaps: short breaks in a straight wall -----------------------
   // On CAD sheets a break can also be a stretch of wall the line finder missed: there
   // the drawing's wall lines carry on across the break, so it becomes wall again.
   // Only breaks with no lines across them are doors.
-  const maxGap = Math.round(1.1 / CELL), minArm = Math.round(0.3 / CELL);
+  // (walls read from the PDF's lines are reliable enough to take double doors, up to 1.9 m)
+  // (a door is only as deep as its wall: a longer stretch of gaps is a narrow room or a passage)
+  const maxGap = Math.round((vec ? 1.9 : 1.1) / CELL), minArm = Math.round(0.3 / CELL), maxDepth = Math.round(0.5 / CELL);
   const maxFix = ink ? Math.round(4 / CELL) : 0;
   const isWall = k => g[k] === C.W || g[k] === C.G;
   const gaps = [];
@@ -178,6 +203,18 @@ export function parsePlan(img, texts = [], opts = {}) {
     }
     return a1 > a0 && hit / (a1 - a0) >= 0.9;
   };
+  // a break with the outside on both sides is not a door (it lies between the building and
+  // something else drawn beside it)
+  const outsideBand = band => {
+    const ls = band.map(b => b.l), l0 = Math.min(...ls) - 1, l1 = Math.max(...ls) + 1;
+    for (const b of band) for (let u = b.e; u < b.s; u++)
+      for (const l of [l0, l1]) {
+        if (l < 0 || l >= (b.horiz ? rows : cols)) continue;
+        const k = b.at(l, u);
+        if (!preOut[k] && g[k] !== C.W && g[k] !== C.G) return false;
+      }
+    return true;
+  };
   // the same break seen on neighbouring rows (across the wall's thickness) is one break
   const byLine = new Map(), keyOf = (h, l) => (h ? 'h' : 'v') + l;
   for (const gp of gaps) { const k = keyOf(gp.horiz, gp.l); if (!byLine.has(k)) byLine.set(k, []); byLine.get(k).push(gp); }
@@ -189,9 +226,11 @@ export function parsePlan(img, texts = [], opts = {}) {
       for (const o of byLine.get(keyOf(band[h].horiz, band[h].l + dl)) || [])
         if (!done.has(o) && Math.abs(o.e - band[h].e) <= 2 && Math.abs(o.s - band[h].s) <= 2) { done.add(o); band.push(o); }
     const span = Math.max(...band.map(b => b.s - b.e));
-    if (ink && band.filter(lined).length >= 2) {
+    // (walls read from the PDF's lines miss nothing that long: there a lined break is a door
+    // drawn shut, unless it's just the width of a wall joining side-on)
+    if (ink && (!vec || span <= maxDepth) && band.filter(lined).length >= 2) {
       for (const b of band) for (let u = b.e; u < b.s; u++) g[b.at(b.l, u)] = C.W;
-    } else if (span <= maxGap) {
+    } else if (span <= maxGap && (!vec || (band.length >= 2 && band.length <= maxDepth && !outsideBand(band)))) {
       for (const b of band) for (let u = b.e; u < b.s; u++) doorCells.push(b.at(b.l, u));
     }
   }
@@ -237,16 +276,53 @@ export function parsePlan(img, texts = [], opts = {}) {
     for (let y = py0; y < py0 + cp && y < H; y++) for (let x = px0; x < px0 + cp && x < W; x++) { n++; sw += wet[y * W + x]; }
     g[k] = n && sw / n >= 0.4 ? C.w : C.f;
   }
+  // the seal can also close off a pocket outside the walls (in the corner where a bay meets
+  // a wall): "floor" that faces the open air along much of its edge, with no wall between, is outside
+  if (seal) {
+    const seen = new Uint8Array(cols * rows);
+    for (let s0 = 0; s0 < g.length; s0++) {
+      if (seen[s0] || (g[s0] !== C.f && g[s0] !== C.w)) continue;
+      const q = [s0];
+      let open = 0, closed = 0;
+      seen[s0] = 1;
+      for (let h = 0; h < q.length; h++) {
+        const k = q[h], c = k % cols;
+        for (const n of [c > 0 ? k - 1 : -1, c < cols - 1 ? k + 1 : -1, k - cols, k + cols]) {
+          if (n < 0 || n >= g.length) { open++; continue; }
+          if (g[n] === C.f || g[n] === C.w) { if (!seen[n]) { seen[n] = 1; q.push(n); } }
+          else if (outside[n]) open++;
+          else closed++;
+        }
+      }
+      if (open > 0.3 * (open + closed)) for (const k of q) { g[k] = C['.']; outside[k] = 1; }
+    }
+  }
   // walls and windows with no floor beside them are bits of other drawings or loose marks (CAD path)
   if (ink) for (const code of [C.W, C.G])
     filterComponents(g, cols, rows, code, cells => cells.some(k => near(g, cols, rows, k, [C.f, C.w, C.D], 2)));
-  // windows that face no outside air: glazed screens become wall, bits of furniture floor (CAD path)
-  if (ink) filterComponents(g, cols, rows, C.G, cells => {
+  // windows that face no outside air: glazed screens become wall, bits of furniture floor
+  // (CAD picture path; windows read from the PDF's lines are trusted: glass partitions are real)
+  if (ink && !vec) filterComponents(g, cols, rows, C.G, cells => {
     if (cells.some(k => near(outside, cols, rows, k, [1], 3))) return true;
     const toWall = cells.some(k => touches(g, cols, rows, k, [C.W]));
     for (const k of cells) g[k] = toWall ? C.W : C.f;
     return true;
   });
+  // Symbols and lettering drawn beside the building (a north arrow, a title) can close up into
+  // little "buildings" of their own: keep only pieces of wall near the building's main walls,
+  // and only floor that some wall still encloses (walls read from a PDF's lines)
+  if (vec) {
+    const isS = v => v === C.W || v === C.G || v === C.D;
+    const pieces = [];
+    filterComponents(g.map(v => (isS(v) ? 1 : 0)), cols, rows, 1, cells => { pieces.push(cells); return true; });
+    const big = Math.max(0, ...pieces.map(p => p.length));
+    const main = new Uint8Array(cols * rows);
+    for (const p of pieces) if (p.length >= Math.max(2 / (CELL * CELL), 0.05 * big)) for (const k of p) main[k] = 1;
+    const nearMain = dilate(main, cols, rows, Math.round(0.6 / CELL));
+    for (const p of pieces) if (!p.some(k => nearMain[k])) for (const k of p) g[k] = C['.'];
+    for (const code of [C.f, C.w])
+      filterComponents(g, cols, rows, code, cells => cells.some(k => near(g, cols, rows, k, [C.W, C.G, C.D], 2)));
+  }
   // lone specks of "wall" (bold label text, symbols) that touch no other wall
   // (inside the house they become floor again)
   const specks = [];
@@ -266,6 +342,41 @@ export function parsePlan(img, texts = [], opts = {}) {
   }
   // door gaps that ended up outside (e.g. dashed patio edges) are not doors
   filterComponents(g, cols, rows, C.D, cells => cells.some(k => touches(g, cols, rows, k, [C.f, C.w])));
+
+  // The walls of a building join up into one network. A piece standing on its own inside a
+  // room (a bar counter, a kitchen island, a half-height wall) is drawn like a wall but isn't
+  // one: it is built to counter height instead (CAD path).
+  if (ink) {
+    const isS = k => g[k] === C.W || g[k] === C.G || g[k] === C.D;
+    const lab = new Int32Array(cols * rows).fill(-1), comps = [];
+    for (let s0 = 0; s0 < g.length; s0++) {
+      if (!isS(s0) || lab[s0] >= 0) continue;
+      const id = comps.length, q = [s0];
+      let open = false;
+      lab[s0] = id;
+      for (let h = 0; h < q.length; h++) {
+        const k = q[h], c = k % cols, r = (k / cols) | 0;
+        for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) {   // joined across hairline breaks
+          const nc = c + dc, nr = r + dr;
+          if (nc < 0 || nr < 0 || nc >= cols || nr >= rows) continue;
+          const n = nr * cols + nc;
+          if (outside[n] && dr * dr + dc * dc <= 2) open = true;
+          if (isS(n) && lab[n] < 0) { lab[n] = id; q.push(n); }
+        }
+      }
+      comps.push({ cells: q, open });
+    }
+    const main = comps.reduce((m, c) => (!m || c.cells.length > m.cells.length ? c : m), null);
+    for (const c of comps) {
+      if (c === main || c.open || c.cells.length > main.cells.length * 0.2) continue;
+      // counters are deep (60 cm or so); a wall or glass screen that only lost its ends is thin
+      const mine = new Set(c.cells);
+      let edge = 0;
+      for (const k of c.cells) for (const n of [k - 1, k + 1, k - cols, k + cols]) if (!mine.has(n)) edge++;
+      if (2 * c.cells.length / edge * CELL < 0.28) continue;
+      for (const k of c.cells) g[k] = C.L;
+    }
+  }
 
   // keep only outdoor areas that touch the building
   filterComponents(g, cols, rows, C.o, comp2 => comp2.some(k => near(g, cols, rows, k, [C.W, C.G, C.D], 6)));
@@ -497,6 +608,26 @@ function keepJoined(m, base, W, H, minSpan) {
     }
     if (!joined || Math.hypot(x1 - x0, y1 - y0) < minSpan) for (const k of q) m[k] = 0;
   }
+}
+// Cells outside a building: flood in from the edge, kept `seal` cells away from the walls
+// (so gaps up to 2·seal count as closed), then grown back up to the walls.
+function floodOut(walls, cols, rows, seal) {
+  const block = dilate(walls, cols, rows, seal), out = new Uint8Array(cols * rows), q = [];
+  for (let c = 0; c < cols; c++) q.push(c, (rows - 1) * cols + c);
+  for (let r = 0; r < rows; r++) q.push(r * cols, r * cols + cols - 1);
+  for (const k of q) out[k] = block[k] ? 0 : 1;
+  for (let h = 0; h < q.length; h++) {
+    const k = q[h];
+    if (!out[k]) continue;
+    const c = k % cols;
+    for (const n of [c > 0 ? k - 1 : -1, c < cols - 1 ? k + 1 : -1, k - cols, k + cols]) {
+      if (n < 0 || n >= out.length || out[n] || block[n]) continue;
+      out[n] = 1; q.push(n);
+    }
+  }
+  const grown = dilate(out, cols, rows, seal);
+  for (let k = 0; k < out.length; k++) out[k] = grown[k] && !walls[k] ? 1 : 0;
+  return out;
 }
 // square dilation by r cells
 function dilate(m, W, H, r) {
